@@ -1,8 +1,6 @@
 # Digdag
 
-[![CircleCI](https://dl.circleci.com/status-badge/img/gh/treasure-data/digdag/tree/master.svg?style=svg&circle-token=5a93079551888e4dc43ad75fe6e2bd312153995c)](https://dl.circleci.com/status-badge/redirect/gh/treasure-data/digdag/tree/master)
-
-[![CI](https://github.com/treasure-data/digdag/workflows/CI/badge.svg)](https://github.com/treasure-data/digdag/actions)
+[![CI](https://github.com/gunosy/digdag/actions/workflows/ci.yml/badge.svg)](https://github.com/gunosy/digdag/actions/workflows/ci.yml)
 
 
 ## [Documentation](https://docs.digdag.io)
@@ -123,7 +121,7 @@ $ open http://localhost:8080/?url=http://localhost:65432/api/swagger.json # Open
 
 Documents are in digdag-docs/src directory. They're built using Sphinx.
 
-Website is hosted on [www.digdag.io](http://www.digdag.io) using Github Pages. Pages are built using deployment step of circle.yml and automatically pushed to [gh-pages branch of digdag-docs repository](https://github.com/treasure-data/digdag-docs/tree/gh-pages).
+The upstream website is hosted on [www.digdag.io](http://www.digdag.io) using Github Pages from the [gh-pages branch of digdag-docs repository](https://github.com/treasure-data/digdag-docs/tree/gh-pages). This fork does not publish documents.
 
 To build the pages and check them locally, follow this instruction.
 

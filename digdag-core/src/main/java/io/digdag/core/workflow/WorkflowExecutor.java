@@ -1,17 +1,19 @@
 package io.digdag.core.workflow;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Optional;
-import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.Inject;
 import io.digdag.client.config.Config;
 import io.digdag.client.config.ConfigException;
 import io.digdag.client.config.ConfigFactory;
+import io.digdag.commons.ThrowablesUtil;
 import io.digdag.core.Limits;
 import io.digdag.core.agent.AgentId;
 import io.digdag.core.database.TransactionManager;
+import io.digdag.core.log.LogMarkers;
 import io.digdag.core.repository.ProjectStoreManager;
 import io.digdag.core.repository.ResourceConflictException;
 import io.digdag.core.repository.ResourceNotFoundException;
@@ -33,13 +35,17 @@ import io.digdag.core.session.Task;
 import io.digdag.core.session.TaskAttemptSummary;
 import io.digdag.core.session.TaskStateCode;
 import io.digdag.core.session.TaskStateFlags;
-import io.digdag.core.session.TaskStateSummary;
+import io.digdag.metrics.DigdagTimed;
+import io.digdag.spi.AccountRouting;
+import io.digdag.spi.AccountRoutingFactory;
 import io.digdag.spi.TaskQueueLock;
 import io.digdag.spi.TaskRequest;
 import io.digdag.spi.TaskResult;
 import io.digdag.spi.TaskQueueRequest;
 import io.digdag.spi.TaskConflictException;
 import io.digdag.spi.TaskNotFoundException;
+import io.digdag.spi.metrics.DigdagMetrics;
+import static io.digdag.spi.metrics.DigdagMetrics.Category;
 import io.digdag.util.RetryControl;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -47,10 +53,8 @@ import org.slf4j.LoggerFactory;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -62,6 +66,7 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import static io.digdag.spi.TaskExecutionException.buildExceptionErrorConfig;
 import static java.util.Locale.ENGLISH;
@@ -83,8 +88,6 @@ import static java.util.Locale.ENGLISH;
  * READY:
  *   enqueueReadyTasks:
  *     enqueueTask:
- *       (if CANCEL_REQUESTED flag is set) lockedTask.setToCanceled:
- *         : CANCELED
  *       lockedTask.setReadyToRunning:
  *         : RUNNING
  *   NOTE: because updated_at column is used as a part of identifier of
@@ -93,6 +96,8 @@ import static java.util.Locale.ENGLISH;
  *
  * RUNNING:
  *   taskFailed:
+ *     (if CANCEL_REQUESTED flag is set) lockedTask.setToCanceled:
+ *       : CANCELED
  *     (if retryInterval is set) lockedTask.setRunningToRetryWaiting:
  *       : RETRY_WAITING with error
  *     (if error task exists) lockedTask.setRunningToPlannedWithDelayedError:
@@ -101,6 +106,8 @@ import static java.util.Locale.ENGLISH;
  *       : ERROR with error
  *
  *   taskSucceeded:
+ *     (if CANCEL_REQUESTED flag is set) lockedTask.setToCanceled:
+ *       : CANCELED
  *     (if subtasks or check task exist) lockedTask.setRunningToPlannedSuccessful:
  *       : PLANNED
  *     lockedTask.setRunningToShortCircuitSuccess:
@@ -167,10 +174,15 @@ public class WorkflowExecutor
     private final ConfigFactory cf;
     private final ObjectMapper archiveMapper;
     private final Config systemConfig;
-
+    private final Limits limits;
+    private final DigdagMetrics metrics;
+    private final AccountRoutingFactory acroaccountRoutingFactoryuteFactory;
+    private final AccountRouting accountRouting;
     private final Lock propagatorLock = new ReentrantLock();
     private final Condition propagatorCondition = propagatorLock.newCondition();
     private volatile boolean propagatorNotice = false;
+    private final boolean enqueueRandomFetch;
+    private final Integer enqueueFetchSize;
 
     @Inject
     public WorkflowExecutor(
@@ -181,7 +193,10 @@ public class WorkflowExecutor
             WorkflowCompiler compiler,
             ConfigFactory cf,
             ObjectMapper archiveMapper,
-            Config systemConfig)
+            Config systemConfig,
+            Limits limits,
+            DigdagMetrics metrics,
+            AccountRoutingFactory accountRoutingFactory)
     {
         this.rm = rm;
         this.sm = sm;
@@ -191,6 +206,12 @@ public class WorkflowExecutor
         this.cf = cf;
         this.archiveMapper = archiveMapper;
         this.systemConfig = systemConfig;
+        this.limits = limits;
+        this.metrics = metrics;
+        this.acroaccountRoutingFactoryuteFactory = accountRoutingFactory;
+        this.accountRouting = this.acroaccountRoutingFactoryuteFactory.newAccountRouting(AccountRouting.ModuleType.EXECUTOR);
+        this.enqueueRandomFetch = systemConfig.get("executor.enqueue_random_fetch", Boolean.class, false);
+        this.enqueueFetchSize = systemConfig.get("executor.enqueue_fetch_size", Integer.class, 100);
     }
 
     public StoredSessionAttemptWithSession submitWorkflow(int siteId,
@@ -218,14 +239,14 @@ public class WorkflowExecutor
     {
         try {
             return sm.getSessionStore(siteId).sessionTransaction((transaction) -> {
-                return func.call(new WorkflowSubmitter(siteId, transaction, rm.getProjectStore(siteId), sm.getSessionStore(siteId), tm));
+                return func.call(new WorkflowSubmitter(siteId, transaction, rm.getProjectStore(siteId), sm.getSessionStore(siteId), tm, limits));
             });
         }
         catch (Exception ex) {
-            Throwables.propagateIfInstanceOf(ex, ResourceNotFoundException.class);
-            Throwables.propagateIfInstanceOf(ex, AttemptLimitExceededException.class);
-            Throwables.propagateIfInstanceOf(ex, SessionAttemptConflictException.class);
-            throw Throwables.propagate(ex);
+            ThrowablesUtil.propagateIfInstanceOf(ex, ResourceNotFoundException.class);
+            ThrowablesUtil.propagateIfInstanceOf(ex, AttemptLimitExceededException.class);
+            ThrowablesUtil.propagateIfInstanceOf(ex, SessionAttemptConflictException.class);
+            throw ThrowablesUtil.propagate(ex);
         }
     }
 
@@ -276,8 +297,8 @@ public class WorkflowExecutor
             SessionStore ss = sm.getSessionStore(siteId);
 
             long activeAttempts = ss.getActiveAttemptCount();
-            if (activeAttempts + 1 > Limits.maxAttempts()) {
-                throw new AttemptLimitExceededException("Too many attempts running. Limit: " + Limits.maxAttempts() + ", Current: " + activeAttempts);
+            if (activeAttempts + 1 > limits.maxAttempts()) {
+                throw new AttemptLimitExceededException("Too many attempts running. Limit: " + limits.maxAttempts() + ", Current: " + activeAttempts);
             }
 
             stored = ss
@@ -371,7 +392,7 @@ public class WorkflowExecutor
             store.insertRootTask(storedAttempt.getId(), rootTask, (taskStore, storedTaskId) -> {
                 try {
                     TaskControl.addInitialTasksExceptingRootTask(taskStore, storedAttempt.getId(),
-                            storedTaskId, tasks, resumingTasks);
+                            storedTaskId, tasks, resumingTasks, limits);
                 }
                 catch (TaskLimitExceededException ex) {
                     throw new WorkflowTaskLimitExceededException(ex);
@@ -458,12 +479,12 @@ public class WorkflowExecutor
                     return !sm.getAttemptStateFlags(attemptId).isDone();
                 }
                 catch (ResourceNotFoundException ex) {
-                    throw Throwables.propagate(ex);
+                    throw ThrowablesUtil.propagate(ex);
                 }
             });
         }
         catch (RuntimeException ex) {
-            Throwables.propagateIfInstanceOf(ex.getCause(), ResourceNotFoundException.class);
+            ThrowablesUtil.propagateIfInstanceOf(ex.getCause(), ResourceNotFoundException.class);
             throw ex;
         }
 
@@ -494,7 +515,7 @@ public class WorkflowExecutor
                 if (tm.<Boolean>begin(() -> !cond.getAsBoolean())) {
                     break;
                 }
-
+                metrics.increment(Category.EXECUTOR, "loopCount");
                 //boolean inced = prop.run();
                 //boolean retried = retryRetryWaitingTasks();
                 //if (inced || retried) {
@@ -506,8 +527,18 @@ public class WorkflowExecutor
                 retryRetryWaitingTasks();
                 enqueueReadyTasks(queuer);
 
-                if (propagateAllPlannedToDone()) {
-                    propagateSessionArchive();
+                /**
+                 *  propagateSessionArchive() should be always called.
+                 *  If propagateSessionArchive() for a session fail,
+                 *  next propagateSessionArchive() never call
+                 *  until propagateAllPlannedToDone() become true.
+                 *  If there is only the session, never archived.
+                 *  Checked by WorkflowExecutorCatchingTest.testPropagateSessionArchive()
+                 */
+                boolean hasModification = propagateAllPlannedToDone();
+                propagateSessionArchive();
+                if (hasModification) {
+                    //propagateSessionArchive();
                 }
                 else {
                     propagatorLock.lock();
@@ -517,6 +548,7 @@ public class WorkflowExecutor
                             waitMsec.set(INITIAL_INTERVAL);
                         }
                         else {
+                            metrics.summary(Category.EXECUTOR, "loopWaitMsec", waitMsec.get());
                             boolean noticed = propagatorCondition.await(waitMsec.get(), TimeUnit.MILLISECONDS);
                             if (noticed && propagatorNotice) {
                                 propagatorNotice = false;
@@ -535,43 +567,104 @@ public class WorkflowExecutor
         }
     }
 
-    private boolean propagateBlockedChildrenToReady()
+    /**
+     * If catch exception then return defaultValue
+     * @param func
+     * @param defaultValue
+     * @param errorMessage
+     * @param <R>
+     * @return
+     */
+    protected <R> R catching(Supplier<R> func, R defaultValue, String errorMessage)
+    {
+        try {
+            return func.get();
+        }
+        catch (Exception e) {
+            catchingNotify(e);
+            metrics.increment(Category.EXECUTOR, "errorInRunWhile");
+            logger.warn(errorMessage);
+            return defaultValue;
+        }
+    }
+
+    /**
+     * Called when catching() catches Exception.
+     * Do noting.
+     * Purpose for test and future extension.
+     * @param e
+     */
+    public void catchingNotify(Exception e) {}
+
+
+    @VisibleForTesting
+    protected Function<Long, Optional<Boolean>> funcPropagateBlockedChildrenToReady()
+    {
+        return (pId) ->
+                tm.begin(()-> sm.lockTaskIfNotLocked(
+                        pId,
+                        (store) -> store.trySetChildrenBlockedToReadyOrShortCircuitPlannedOrCanceled(pId) > 0)
+                );
+    }
+
+    @DigdagTimed(category = "executor", appendMethodName = true)
+    public boolean propagateBlockedChildrenToReady()
     {
         boolean anyChanged = false;
         long lastParentId = 0;
         while (true) {
             long finalLastParentId = lastParentId;
-            List<Long> parentIds = tm.begin(() -> sm.findDirectParentsOfBlockedTasks(finalLastParentId));
+            List<Long> parentIds = tm.begin(() -> sm.findDirectParentsOfBlockedTasks(finalLastParentId, accountRouting));
 
             if (parentIds.isEmpty()) {
                 break;
             }
+
             anyChanged = parentIds
                     .stream()
-                    .map(parentId -> tm.begin(() ->
-                            sm.lockTaskIfNotLocked(parentId, (store) ->
-                                    store.trySetChildrenBlockedToReadyOrShortCircuitPlannedOrCanceled(parentId) > 0)).or(false))
+                    .map(parentId ->
+                            catching(
+                                    ()->funcPropagateBlockedChildrenToReady().apply(parentId),
+                                    Optional.<Boolean>absent(),
+                                    "Failed to set children to ready. paretId:" + parentId
+                            )
+                            .or(false)
+                    )
                     .reduce(anyChanged, (a, b) -> a || b);
             lastParentId = parentIds.get(parentIds.size() - 1);
         }
         return anyChanged;
     }
 
-    private boolean propagateAllPlannedToDone()
+    protected Function<Long, Optional<Boolean>> funcSetDoneFromDoneChildren()
+    {
+        return (tId) ->
+                tm.begin(() ->
+                        sm.lockTaskIfNotLocked(tId, (store, storedTask) ->
+                                setDoneFromDoneChildren(new TaskControl(store, storedTask, limits))));
+    }
+
+    @DigdagTimed(category = "executor", appendMethodName = true)
+    protected boolean propagateAllPlannedToDone()
     {
         boolean anyChanged = false;
         long lastTaskId = 0;
         while (true) {
             long finalLastTaskId = lastTaskId;
-            List<Long> taskIds = tm.begin(() -> sm.findTasksByState(TaskStateCode.PLANNED, finalLastTaskId));
+            List<Long> taskIds = tm.begin(() -> sm.findTasksByState(TaskStateCode.PLANNED, finalLastTaskId, accountRouting));
             if (taskIds.isEmpty()) {
                 break;
             }
             anyChanged = taskIds
                     .stream()
-                    .map(taskId -> tm.begin(() ->
-                            sm.lockTaskIfNotLocked(taskId, (store, storedTask) ->
-                                    setDoneFromDoneChildren(new TaskControl(store, storedTask)))).or(false))
+                    .map(taskId ->
+                            catching(
+                                    ()->funcSetDoneFromDoneChildren().apply(taskId),
+                                    Optional.<Boolean>absent(),
+                                    "Failed to call setDoneFromDoneChildren. taskId:" + taskId
+                            )
+                            .or(false)
+                    )
                     .reduce(anyChanged, (a, b) -> a || b);
             lastTaskId = taskIds.get(taskIds.size() - 1);
         }
@@ -626,9 +719,9 @@ public class WorkflowExecutor
             // group error
             boolean updated;
 
-            RetryControl retryControl = RetryControl.prepare(task.getConfig().getMerged(), task.getStateParams(), false);  // don't retry by default
-            boolean willRetry = retryControl.evaluate();
-            if (willRetry) {
+            Optional<RetryControl> retryControlOpt = checkRetry(task);
+            if (retryControlOpt.isPresent()) {
+                RetryControl retryControl = retryControlOpt.get();
                 updated = lockedTask.setPlannedToGroupRetryWaiting(
                         retryControl.getNextRetryStateParams(),
                         retryControl.getNextRetryInterval());
@@ -694,6 +787,29 @@ public class WorkflowExecutor
         }
     }
 
+
+    /**
+     * Check retriable of task
+     * @param task
+     * @return if present(), should retry, if absent() should not retry.
+     */
+    Optional<RetryControl> checkRetry(StoredTask task)
+    {
+        try {
+            RetryControl retryControl = RetryControl.prepare(task.getConfig().getMerged(), task.getStateParams(), false);  // don't retry by default
+            if (retryControl.evaluate()) {
+                return Optional.of(retryControl);
+            }
+            else {
+                return Optional.absent();
+            }
+        }
+        catch (ConfigException ce) {
+            logger.warn("Ignore retry parameter because of invalid retry configuration. attempt_id:{} config:{}", task.getAttemptId(), task.getConfig());
+            return Optional.absent();
+        }
+    }
+
     private void collectErrorParams(Config params, StoredTask task)
     {
         List<Long> childrenFromThis;
@@ -719,41 +835,57 @@ public class WorkflowExecutor
         params.set("error", error);
     }
 
-    private boolean propagateSessionArchive()
+    @VisibleForTesting
+    protected Function<TaskAttemptSummary, Optional<Boolean>> funcArchiveTasks()
+    {
+        return (t) ->
+                tm.begin(() ->
+                        sm.lockAttemptIfExists(t.getAttemptId(), (store, summary) -> {
+                            if (summary.getStateFlags().isDone()) {
+                                // already archived. This means that another thread archived
+                                // this attempt after findRootTasksByStates call.
+                                return false;
+                            }
+                            else {
+                                SessionAttemptControl control = new SessionAttemptControl(store, t.getAttemptId());
+                                control.archiveTasks(archiveMapper, t.getState() == TaskStateCode.SUCCESS);
+                                return true;
+                            }
+                        }));
+    }
+
+    @DigdagTimed(category = "executor", appendMethodName = true)
+    protected boolean propagateSessionArchive()
     {
         boolean anyChanged = false;
         long lastTaskId = 0;
         while (true) {
             long finalLastTaskId = lastTaskId;
             List<TaskAttemptSummary> tasks =
-                    tm.begin(() -> sm.findRootTasksByStates(TaskStateCode.doneStates(), finalLastTaskId));
+                    tm.begin(() -> sm.findRootTasksByStates(TaskStateCode.doneStates(), finalLastTaskId, accountRouting));
             if (tasks.isEmpty()) {
                 break;
             }
             anyChanged = tasks
                     .stream()
-                    .map(task ->tm.begin(() ->
-                            sm.lockAttemptIfExists(task.getAttemptId(), (store, summary) -> {
-                                if (summary.getStateFlags().isDone()) {
-                                    // already archived. This means that another thread archived
-                                    // this attempt after findRootTasksByStates call.
-                                    return false;
-                                }
-                                else {
-                                    SessionAttemptControl control = new SessionAttemptControl(store, task.getAttemptId());
-                                    control.archiveTasks(archiveMapper, task.getState() == TaskStateCode.SUCCESS);
-                                    return true;
-                                }
-                            }).or(false)))
+                    .map(task ->
+                            catching(
+                                ()->funcArchiveTasks().apply(task),
+                                Optional.<Boolean>absent(),
+                                    "Failed to call archiveTasks. taskId:" + task.getId()
+                            )
+                            .or(false)
+                    )
                     .reduce(anyChanged, (a, b) -> a || b);
             lastTaskId = tasks.get(tasks.size() - 1).getId();
         }
         return anyChanged;
     }
 
-    private boolean retryRetryWaitingTasks()
+    @DigdagTimed(category = "executor", appendMethodName = true)
+    protected boolean retryRetryWaitingTasks()
     {
-        return tm.begin(() -> sm.trySetRetryWaitingToReady() > 0);
+        return tm.begin(() -> sm.trySetRetryWaitingToReady(accountRouting) > 0);
     }
 
     private class TaskQueuer
@@ -802,22 +934,32 @@ public class WorkflowExecutor
         //}
     }
 
-    private void enqueueReadyTasks(TaskQueuer queuer)
+    @VisibleForTesting
+    protected Function<Long, Boolean> funcEnqueueTask()
     {
-        List<Long> readyTaskIds = tm.begin(() -> sm.findAllReadyTaskIds(100));
+        return (tId) ->
+                tm.begin(() -> {
+                    enqueueTask(dispatcher, tId);
+                    return true;
+                });
+    }
+
+    @DigdagTimed(category = "executor", appendMethodName = true)
+    protected void enqueueReadyTasks(TaskQueuer queuer)
+    {
+        List<Long> readyTaskIds = tm.begin(() -> sm.findAllReadyTaskIds(enqueueFetchSize, enqueueRandomFetch, accountRouting));
+        logger.trace("readyTaskIds:{}", readyTaskIds);
         for (long taskId : readyTaskIds) {  // TODO randomize this result to achieve concurrency
-            tm.begin(() -> {
-                enqueueTask(dispatcher, taskId);
-                return null;
-            });
+            catching(()->funcEnqueueTask().apply(taskId), true, "Failed to call enqueueTask. taskId:" + taskId);
             //queuer.asyncEnqueueTask(taskId);  // TODO async queuing is probably unnecessary but not sure
         }
     }
 
-    private void enqueueTask(final TaskQueueDispatcher dispatcher, final long taskId)
+    @DigdagTimed(category="executor", appendMethodName = true)
+    protected void enqueueTask(final TaskQueueDispatcher dispatcher, final long taskId)
     {
         sm.lockTaskIfNotLocked(taskId, (store, task) -> {
-            TaskControl lockedTask = new TaskControl(store, task);
+            TaskControl lockedTask = new TaskControl(store, task, limits);
             if (lockedTask.getState() != TaskStateCode.READY) {
                 return false;
             }
@@ -826,9 +968,8 @@ public class WorkflowExecutor
                 return retryGroupingTask(lockedTask);
             }
 
-            if (task.getStateFlags().isCancelRequested()) {
-                return lockedTask.setToCanceled();
-            }
+            // NOTE: Nothing to do here because CANCEL_REQUESTED task will be handled by　an agent.
+            // See also state transitions.
 
             int siteId;
             try {
@@ -880,7 +1021,9 @@ public class WorkflowExecutor
             }
             catch (Exception ex) {
                 tm.reset();
-                logger.error("Enqueue error, making this task failed: {}", task, ex);
+                logger.error(
+                        LogMarkers.UNEXPECTED_SERVER_ERROR,
+                        "Enqueue error, making this task failed: {}", task, ex);
                 // TODO retry here?
                 return taskFailed(lockedTask,
                         buildExceptionErrorConfig(ex).toConfig(cf));
@@ -927,7 +1070,9 @@ public class WorkflowExecutor
             }
             catch (RuntimeException ex) {
                 tm.reset();
-                logger.error("Invalid association of task queue lock id: {}", lock, ex);
+                logger.error(
+                        LogMarkers.UNEXPECTED_SERVER_ERROR,
+                        "Invalid association of task queue lock id: {}", lock, ex);
             }
         }
         return builder.build();
@@ -1008,6 +1153,7 @@ public class WorkflowExecutor
                 .attemptId(attempt.getId())
                 .sessionId(attempt.getSessionId())
                 .retryAttemptName(attempt.getRetryAttemptName())
+                .isCancelRequested(task.getStateFlags().isCancelRequested())
                 .taskName(task.getFullName())
                 .lockId(lockId)
                 .timeZone(attempt.getTimeZone())
@@ -1017,6 +1163,9 @@ public class WorkflowExecutor
                 .localConfig(localConfig)
                 .config(params)
                 .lastStateParams(task.getStateParams())
+                .workflowDefinitionId(attempt.getWorkflowDefinitionId())
+                .retryCount(task.getRetryCount())
+                .startedAt(task.getStartedAt())
                 .build();
 
             return Optional.of(request);
@@ -1035,7 +1184,7 @@ public class WorkflowExecutor
 
         TaskTree tree = new TaskTree(sm.getTaskRelations(task.getAttemptId()));
         List<Long> childrenIdList = tree.getRecursiveChildrenIdList(task.getId());
-        lockedTask.copyInitialTasksForRetry(childrenIdList);
+        lockedTask.copyInitialTasksForRetry(task.getFullName(), childrenIdList);
 
         lockedTask.setGroupRetryReadyToPlanned();
 
@@ -1046,7 +1195,7 @@ public class WorkflowExecutor
             Config error)
     {
         boolean changed = sm.lockTaskIfExists(taskId, (store, task) ->
-            taskFailed(new TaskControl(store, task), error)
+            taskFailed(new TaskControl(store, task, limits), error)
         ).or(false);
         if (changed) {
             try {
@@ -1068,7 +1217,7 @@ public class WorkflowExecutor
             TaskResult result)
     {
         boolean changed = sm.lockTaskIfExists(taskId, (store, task) ->
-            taskSucceeded(new TaskControl(store, task),
+            taskSucceeded(new TaskControl(store, task, limits),
                     result)
         ).or(false);
         if (changed) {
@@ -1092,7 +1241,7 @@ public class WorkflowExecutor
             Optional<Config> error)
     {
         boolean changed = sm.lockTaskIfExists(taskId, (store, task) ->
-            retryTask(new TaskControl(store, task),
+            retryTask(new TaskControl(store, task, limits),
                 retryInterval, retryStateParams,
                 error)
         ).or(false);
@@ -1196,7 +1345,11 @@ public class WorkflowExecutor
         }
         catch (ConfigException ex) {
             // Subtask config or _check task config has a problem (e.g. more than one operator).
-            return taskFailed(lockedTask, buildExceptionErrorConfig(ex).toConfig(cf));
+            Config errorConfig = buildExceptionErrorConfig(ex).toConfig(cf);
+            logger.error("Configuration error at task {}: {}",
+                    lockedTask.get().getFullName(),
+                    errorConfig.get("message", String.class, ""));
+            return taskFailed(lockedTask, errorConfig);
         }
 
         boolean updated;

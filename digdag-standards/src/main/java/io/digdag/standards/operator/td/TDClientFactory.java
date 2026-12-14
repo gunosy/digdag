@@ -10,15 +10,25 @@ import io.digdag.client.config.ConfigException;
 import io.digdag.spi.SecretProvider;
 import io.digdag.standards.Proxies;
 import io.digdag.standards.operator.td.TDOperator.SystemDefaultConfig;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.Map;
 
 import static org.jboss.resteasy.util.Encode.decode;
 
-class TDClientFactory
+public class TDClientFactory implements BaseTDClientFactory
 {
-    @VisibleForTesting
-    static TDClientBuilder clientBuilderFromConfig(SystemDefaultConfig systemDefaultConfig, Map<String, String> env, Config params, SecretProvider secrets)
+
+    private static Logger logger = LoggerFactory.getLogger(TDClientFactory.class);
+
+    @Override
+    public TDClient createClient(SystemDefaultConfig systemDefaultConfig, Map<String, String> env, Config params, SecretProvider secrets)
+    {
+        return clientFromConfig(systemDefaultConfig, env, params, secrets);
+    }
+
+    protected static TDClientBuilder clientBuilderFromConfig(SystemDefaultConfig systemDefaultConfig, Map<String, String> env, Config params, SecretProvider secrets)
     {
         TDClientBuilder builder = TDClient.newBuilder(false);
 
@@ -38,6 +48,17 @@ class TDClientFactory
             }
         }
 
+        String apikey = getApikey(secrets);
+
+        return builder
+                .setEndpoint(secrets.getSecretOptional("endpoint").or(() -> params.get("endpoint", String.class, systemDefaultConfig.getEndpoint())))
+                .setUseSSL(useSSL)
+                .setApiKey(apikey)
+                .setRetryLimit(0)  // disable td-client's retry mechanism
+                ;
+    }
+
+    static String getApikey(SecretProvider secrets) {
         Optional<String> apikey = secrets.getSecretOptional("apikey").transform(String::trim);
         if (!apikey.isPresent()) {
             throw new ConfigException("The 'td.apikey' secret is missing");
@@ -45,21 +66,15 @@ class TDClientFactory
         if (apikey.get().isEmpty()) {
             throw new ConfigException("The 'td.apikey' secret is empty");
         }
-
-        return builder
-                .setEndpoint(secrets.getSecretOptional("endpoint").or(() -> params.get("endpoint", String.class, systemDefaultConfig.getEndpoint())))
-                .setUseSSL(useSSL)
-                .setApiKey(apikey.get())
-                .setRetryLimit(0)  // disable td-client's retry mechanism
-                ;
+        return apikey.get();
     }
 
-    static TDClient clientFromConfig(SystemDefaultConfig systemDefaultConfig, Map<String, String> env, Config params, SecretProvider secrets)
+    protected static TDClient clientFromConfig(SystemDefaultConfig systemDefaultConfig, Map<String, String> env, Config params, SecretProvider secrets)
     {
         return clientBuilderFromConfig(systemDefaultConfig, env, params, secrets).build();
     }
 
-    private static ProxyConfig proxyConfig(Config config, SecretProvider secrets)
+    protected static ProxyConfig proxyConfig(Config config, SecretProvider secrets)
     {
         ProxyConfig.ProxyConfigBuilder builder = new ProxyConfig.ProxyConfigBuilder();
 

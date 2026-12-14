@@ -9,20 +9,21 @@ import java.nio.file.Paths;
 import java.nio.file.Files;
 import java.util.Map;
 
-import com.google.common.base.*;
-import com.google.common.collect.*;
-import com.google.inject.Guice;
+import com.google.common.base.Function;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import com.google.inject.Provider;
 import com.google.inject.Inject;
 import com.google.inject.Injector;
 import com.google.inject.Module;
 import com.google.inject.Scopes;
 import com.google.inject.util.Modules;
-import com.google.inject.multibindings.Multibinder;
+import io.digdag.commons.ThrowablesUtil;
+import io.digdag.core.acroute.AccountRoutingModule;
 import io.digdag.core.database.TransactionManager;
 import io.digdag.core.notification.NotificationModule;
 import io.digdag.core.queue.QueueModule;
-import io.digdag.core.config.YamlConfigLoader;
 import io.digdag.core.database.DatabaseModule;
 import io.digdag.core.workflow.WorkflowModule;
 import io.digdag.core.workflow.WorkflowExecutorModule;
@@ -37,6 +38,8 @@ import io.digdag.core.log.LogModule;
 import io.digdag.core.plugin.PluginSet;
 import io.digdag.core.plugin.DynamicPluginModule;
 import io.digdag.core.plugin.SystemPluginModule;
+import io.digdag.metrics.StdDigdagMetrics;
+import io.digdag.spi.metrics.DigdagMetrics;
 import org.embulk.guice.LifeCycleInjector;
 import com.fasterxml.jackson.module.guice.ObjectMapperModule;
 import com.fasterxml.jackson.datatype.guava.GuavaModule;
@@ -187,11 +190,14 @@ public class DigdagEmbed
                     new NotificationModule(),
                     new StorageModule(),
                     new EnvironmentModule(environment),
+                    new AccountRoutingModule(),
                     (binder) -> {
                         binder.bind(ProjectArchiveLoader.class);
                         binder.bind(ConfigElement.class).toInstance(systemConfig);
                         binder.bind(Config.class).toProvider(SystemConfigProvider.class);
                         binder.bind(TempFileManager.class).toProvider(TempFileManagerProvider.class).in(Scopes.SINGLETON);
+                        binder.bind(DigdagMetrics.class).toInstance(StdDigdagMetrics.empty());
+                        binder.bind(Limits.class).asEagerSingleton();
                     }
                 ));
             if (withWorkflowExecutor) {
@@ -252,7 +258,7 @@ public class DigdagEmbed
                             return Files.createTempDirectory("digdag-tempdir");
                         }
                         catch (IOException ex) {
-                            throw Throwables.propagate(ex);
+                            throw ThrowablesUtil.propagate(ex);
                         }
                     });
             this.manager = new TempFileManager(dir);

@@ -6,10 +6,8 @@ import com.google.common.base.Optional;
 import com.google.common.collect.ImmutableMap;
 import com.treasuredata.client.TDClient;
 import com.treasuredata.client.TDClientException;
-import com.treasuredata.client.TDClientHttpConflictException;
 import com.treasuredata.client.TDClientHttpException;
 import com.treasuredata.client.TDClientHttpNotFoundException;
-import com.treasuredata.client.TDClientHttpUnauthorizedException;
 import com.treasuredata.client.model.TDJob;
 import com.treasuredata.client.model.TDJobSummary;
 import io.digdag.client.api.JacksonTimeModule;
@@ -21,7 +19,6 @@ import io.digdag.spi.TaskExecutionException;
 import io.digdag.standards.operator.DurationInterval;
 import io.digdag.standards.operator.state.TaskState;
 import io.digdag.standards.operator.td.TDOperator.SystemDefaultConfig;
-import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.ExpectedException;
@@ -30,13 +27,18 @@ import org.mockito.Mock;
 import org.mockito.runners.MockitoJUnitRunner;
 
 import java.time.Duration;
+import java.util.Date;
 
 import static org.hamcrest.Matchers.is;
-import static org.junit.Assert.assertThat;
-import static org.junit.Assert.fail;
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.Matchers.any;
 import static org.mockito.Matchers.anyString;
-import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.atMost;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -57,6 +59,7 @@ public class TDOperatorTest
     };
 
     private static final ImmutableMap<String, String> EMPTY_ENV = ImmutableMap.of();
+    private static final BaseTDClientFactory clientFactory = new TDClientFactory();
 
     @Rule public final ExpectedException exception = ExpectedException.none();
 
@@ -88,7 +91,7 @@ public class TDOperatorTest
                 ImmutableMap.of("apikey", "foobar").get(key));
 
         exception.expect(ConfigException.class);
-        TDOperator.fromConfig(DEFAULT_DEFAULT_SYSTEM_CONFIG, EMPTY_ENV, config, secrets);
+        TDOperator.fromConfig(clientFactory, DEFAULT_DEFAULT_SYSTEM_CONFIG, EMPTY_ENV, config, secrets);
     }
 
     @Test
@@ -102,7 +105,7 @@ public class TDOperatorTest
                 ImmutableMap.of("apikey", "foobar").get(key));
 
         exception.expect(ConfigException.class);
-        TDOperator.fromConfig(DEFAULT_DEFAULT_SYSTEM_CONFIG, EMPTY_ENV, config, secrets);
+        TDOperator.fromConfig(clientFactory, DEFAULT_DEFAULT_SYSTEM_CONFIG, EMPTY_ENV, config, secrets);
     }
 
     @Test
@@ -116,7 +119,7 @@ public class TDOperatorTest
                 ImmutableMap.of("apikey", "").get(key));
 
         exception.expect(ConfigException.class);
-        TDOperator.fromConfig(DEFAULT_DEFAULT_SYSTEM_CONFIG, EMPTY_ENV, config, secrets);
+        TDOperator.fromConfig(clientFactory, DEFAULT_DEFAULT_SYSTEM_CONFIG, EMPTY_ENV, config, secrets);
     }
 
     @Test
@@ -130,7 +133,7 @@ public class TDOperatorTest
                 ImmutableMap.of("apikey", " \n\t").get(key));
 
         exception.expect(ConfigException.class);
-        TDOperator.fromConfig(DEFAULT_DEFAULT_SYSTEM_CONFIG, EMPTY_ENV, config, secrets);
+        TDOperator.fromConfig(clientFactory, DEFAULT_DEFAULT_SYSTEM_CONFIG, EMPTY_ENV, config, secrets);
     }
 
     @Test
@@ -141,14 +144,17 @@ public class TDOperatorTest
                 .set("database", "foobar");
         SecretProvider secrets = key -> Optional.fromNullable(
                 ImmutableMap.of("apikey", "quux").get(key));
-        TDOperator.fromConfig(DEFAULT_DEFAULT_SYSTEM_CONFIG, EMPTY_ENV, config, secrets);
+        TDOperator.fromConfig(clientFactory, DEFAULT_DEFAULT_SYSTEM_CONFIG, EMPTY_ENV, config, secrets);
     }
 
     @Test
     public void testRunJob()
             throws Exception
     {
-        TDOperator operator = new TDOperator(client, "foobar");
+        SecretProvider secrets = key -> Optional.fromNullable(
+                ImmutableMap.of("apikey", "quux").get(key));
+
+        TDOperator operator = new TDOperator(client, "foobar", secrets);
 
         Config state0 = configFactory.create();
 
@@ -202,7 +208,10 @@ public class TDOperatorTest
     public void verifyRetries()
             throws Exception
     {
-        TDOperator operator = new TDOperator(client, "foobar");
+        SecretProvider secrets = key -> Optional.fromNullable(
+                ImmutableMap.of("apikey", "quux").get(key));
+
+        TDOperator operator = new TDOperator(client, "foobar", secrets);
 
         String jobStateKey = "fooJob";
 
@@ -335,10 +344,26 @@ public class TDOperatorTest
     }
 
     @Test
+    public void checkAuthenticationErrorException()
+            throws Exception
+    {
+        TDClientHttpException ex = new TDClientHttpException(TDClientException.ErrorType.AUTHENTICATION_FAILURE, "unauthorized", 401, new Date());
+        boolean isAuthenticationError = TDOperator.isAuthenticationErrorException(ex);
+        assertTrue(isAuthenticationError);
+
+        ex = new TDClientHttpException(TDClientException.ErrorType.TARGET_NOT_FOUND, "not found", 404, new Date());
+        isAuthenticationError = TDOperator.isAuthenticationErrorException(ex);
+        assertFalse(isAuthenticationError);
+    }
+
+    @Test
     public void verifyNoRetryOn404()
             throws Exception
     {
-        TDOperator operator = new TDOperator(client, "foobar");
+        SecretProvider secrets = key -> Optional.fromNullable(
+                ImmutableMap.of("apikey", "quux").get(key));
+
+        TDOperator operator = new TDOperator(client, "foobar", secrets);
 
         String jobStateKey = "fooJob";
 
@@ -358,7 +383,10 @@ public class TDOperatorTest
     public void verifyNoRetryInvalidTableName()
             throws Exception
     {
-        TDOperator operator = new TDOperator(client, "foobar");
+        SecretProvider secrets = key -> Optional.fromNullable(
+                ImmutableMap.of("apikey", "quux").get(key));
+
+        TDOperator operator = new TDOperator(client, "foobar", secrets);
 
         String jobStateKey = "fooJob";
 
@@ -378,7 +406,10 @@ public class TDOperatorTest
     public void testRunJobMigrateState()
             throws Exception
     {
-        TDOperator operator = new TDOperator(client, "foobar");
+        SecretProvider secrets = key -> Optional.fromNullable(
+                ImmutableMap.of("apikey", "quux").get(key));
+
+        TDOperator operator = new TDOperator(client, "foobar", secrets);
 
         Config state0 = configFactory.create();
 
@@ -413,6 +444,62 @@ public class TDOperatorTest
                 .set("config.td.default_endpoint", "api.treasuredata.co.jp");
         SystemDefaultConfig overrides = TDOperator.systemDefaultConfig(overrideConfig);
         assertThat(overrides.getEndpoint(), is("api.treasuredata.co.jp"));
+    }
+
+    @Test
+    public void testDatabaseCreateSuccess()
+    {
+        SecretProvider secrets = key -> Optional.fromNullable(
+                ImmutableMap.of("apikey", "quux").get(key));
+        doNothing().when(client).createDatabase(anyString());
+        doReturn(true).when(client).existsDatabase(anyString());
+        TDOperator operator = new TDOperator(client, "foobar", secrets);
+
+        operator.ensureDatabaseCreated("test");
+
+        verify(client, atMost(1)).createDatabase("test");
+    }
+
+    @Test
+    public void testDatabaseCreateFail()
+    {
+        SecretProvider secrets = key -> Optional.fromNullable(
+                ImmutableMap.of("apikey", "quux").get(key));
+        doNothing().when(client).createDatabase(anyString());
+        doReturn(false).when(client).existsDatabase(anyString());
+        TDOperator operator = new TDOperator(client, "foobar", secrets);
+
+        operator.ensureDatabaseCreated("test");
+
+        verify(client, atLeast(2)).createDatabase("test");
+    }
+
+    @Test
+    public void testTableCreateSuccess()
+    {
+        SecretProvider secrets = key -> Optional.fromNullable(
+                ImmutableMap.of("apikey", "quux").get(key));
+        doNothing().when(client).createTable(anyString(), anyString());
+        doReturn(true).when(client).existsTable(anyString(), anyString());
+        TDOperator operator = new TDOperator(client, "foobar", secrets);
+
+        operator.ensureTableCreated("test");
+
+        verify(client,atMost(1)).createTable(anyString(), anyString());
+    }
+
+    @Test
+    public void testTableCreateFail()
+    {
+        SecretProvider secrets = key -> Optional.fromNullable(
+                ImmutableMap.of("apikey", "quux").get(key));
+        doNothing().when(client).createTable(anyString(), anyString());
+        doReturn(false).when(client).existsTable(anyString(), anyString());
+        TDOperator operator = new TDOperator(client, "foobar", secrets);
+
+        operator.ensureTableCreated("test");
+
+        verify(client,atLeast(2)).createTable(anyString(), anyString());
     }
 
     private TDJobSummary summary(String jobId, TDJob.Status status) {

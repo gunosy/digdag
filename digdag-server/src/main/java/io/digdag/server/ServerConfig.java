@@ -5,14 +5,15 @@ import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.fasterxml.jackson.datatype.guava.GuavaModule;
 import com.google.common.base.Optional;
 import com.google.common.collect.ImmutableList;
+import io.digdag.client.DigdagClient;
 import io.digdag.client.config.Config;
 import io.digdag.client.config.ConfigElement;
 import io.digdag.client.config.ConfigFactory;
 import io.digdag.guice.rs.server.undertow.UndertowServerConfig;
 import io.digdag.guice.rs.server.undertow.UndertowListenAddress;
+import io.digdag.server.metrics.DigdagMetricsConfig;
 import io.digdag.server.rs.AdminRestricted;
 import org.immutables.value.Value;
-
 import java.util.Map;
 import java.util.List;
 import java.util.Set;
@@ -29,7 +30,6 @@ public interface ServerConfig
     public static final int DEFAULT_PORT = 65432;
     public static final String DEFAULT_BIND = "127.0.0.1";
     public static final String DEFAULT_ACCESS_LOG_PATTERN = "json";
-    public static final String DEFAULT_AUTHENTICATOR_CLASS = "io.digdag.standards.auth.jwt.JwtAuthenticator";
 
     public Optional<String> getServerRuntimeInfoPath();
 
@@ -51,15 +51,12 @@ public interface ServerConfig
 
     public Map<String,String> getEnvironment();
 
-    public String getAuthenticatorClass();
-
     public static ImmutableServerConfig.Builder defaultBuilder()
     {
         return ImmutableServerConfig.builder()
             .port(DEFAULT_PORT)
             .bind(DEFAULT_BIND)
             .accessLogPattern(DEFAULT_ACCESS_LOG_PATTERN)
-            .authenticatorClass(DEFAULT_AUTHENTICATOR_CLASS)
             .executorEnabled(true);
     }
 
@@ -95,17 +92,22 @@ public interface ServerConfig
             .headers(readPrefixed.apply("server.http.headers."))
             .systemConfig(ConfigElement.copyOf(config))  // systemConfig needs to include other keys such as server.port so that ServerBootstrap.initialize can recover ServerConfig from this systemConfig
             .environment(readPrefixed.apply("server.environment."))
-            .authenticatorClass(config.get("server.authenticator-class", String.class, DEFAULT_AUTHENTICATOR_CLASS))
             .build();
     }
 
     public static ServerConfig convertFrom(ConfigElement configElement)
     {
+        //ToDo replaced with configFactory()
         ConfigFactory cf = new ConfigFactory(
                 new ObjectMapper()
                 .registerModule(new GuavaModule())
                 );
         return convertFrom(configElement.toConfig(cf));
+    }
+
+    public static ConfigFactory configFactory()
+    {
+        return new ConfigFactory(DigdagClient.objectMapper());
     }
 
     Set<Integer> getAdminSites();

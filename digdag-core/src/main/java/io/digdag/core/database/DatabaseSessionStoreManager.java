@@ -56,15 +56,19 @@ import io.digdag.core.session.TaskStateFlags;
 import io.digdag.core.session.TaskStateSummary;
 import io.digdag.core.session.TaskType;
 import io.digdag.core.workflow.TaskConfig;
+import io.digdag.metrics.DigdagTimed;
+import io.digdag.spi.AccountRouting;
 import io.digdag.spi.TaskReport;
 import io.digdag.spi.TaskResult;
-import org.skife.jdbi.v2.DBI;
+import io.digdag.spi.ac.AccessController;
 import org.skife.jdbi.v2.Handle;
 import org.skife.jdbi.v2.StatementContext;
 import org.skife.jdbi.v2.sqlobject.Bind;
 import org.skife.jdbi.v2.sqlobject.GetGeneratedKeys;
 import org.skife.jdbi.v2.sqlobject.SqlQuery;
 import org.skife.jdbi.v2.sqlobject.SqlUpdate;
+import org.skife.jdbi.v2.sqlobject.customizers.Define;
+import org.skife.jdbi.v2.sqlobject.stringtemplate.UseStringTemplate3StatementLocator;
 import org.skife.jdbi.v2.tweak.ResultSetMapper;
 
 import java.io.IOException;
@@ -73,10 +77,10 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.ZoneId;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -218,12 +222,14 @@ public class DatabaseSessionStoreManager
         return new DatabaseSessionStore(siteId);
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public Instant getStoreTime()
     {
         return autoCommit((handle, dao) -> dao.now());
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public int getSiteIdOfTask(long taskId)
         throws ResourceNotFoundException
@@ -233,6 +239,7 @@ public class DatabaseSessionStoreManager
                 "session attempt of task id=%d", taskId);
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public StoredSessionAttemptWithSession getAttemptWithSessionById(long attemptId)
         throws ResourceNotFoundException
@@ -242,6 +249,7 @@ public class DatabaseSessionStoreManager
                 "session attempt id=%d", attemptId);
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public AttemptStateFlags getAttemptStateFlags(long attemptId)
         throws ResourceNotFoundException
@@ -260,6 +268,7 @@ public class DatabaseSessionStoreManager
         return AttemptStateFlags.of(stateFlags);
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public boolean isAnyNotDoneAttempts()
     {
@@ -274,18 +283,28 @@ public class DatabaseSessionStoreManager
             );
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
-    public List<Long> findAllReadyTaskIds(int maxEntries)
+    public List<Long> findAllReadyTaskIds(int maxEntries, boolean randomFetch, AccountRouting accountRouting)
     {
-        return autoCommit((handle, dao) -> dao.findAllTaskIdsByState(TaskStateCode.READY.get(), maxEntries));
+        String randomClause = randomFetch ? "order by random()" : "";
+        Optional<String> accountFilter = accountRouting.getFilterSQLOpt();
+        if (accountFilter.isPresent()) {
+            return autoCommit((handle, dao) -> dao.findAllTaskIdsByStateWithAccountFilter(TaskStateCode.READY.get(), maxEntries, randomClause, accountFilter.get()));
+        }
+        else {
+            return autoCommit((handle, dao) -> dao.findAllTaskIdsByState(TaskStateCode.READY.get(), maxEntries, randomClause));
+        }
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public List<StoredSessionAttempt> findActiveAttemptsCreatedBefore(Instant createdBefore, long lastId, int limit)
     {
         return autoCommit((handle, dao) -> dao.findActiveAttemptsCreatedBefore(sqlTimestampOf(createdBefore), lastId, limit));
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public List<TaskAttemptSummary> findTasksStartedBeforeWithState(TaskStateCode[] states, Instant startedBefore, long lastId, int limit)
     {
@@ -312,6 +331,7 @@ public class DatabaseSessionStoreManager
     }
 
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public <T> Optional<T> lockAttemptIfExists(long attemptId, AttemptLockAction<T> func)
     {
@@ -326,20 +346,40 @@ public class DatabaseSessionStoreManager
         });
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public List<TaskStateSummary> findRecentlyChangedTasks(Instant updatedSince, long lastId)
     {
         return autoCommit((handle, dao) -> dao.findRecentlyChangedTasks(updatedSince, lastId, 100));
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
-    public List<Long> findTasksByState(TaskStateCode state, long lastId)
+    public List<Long> findTasksByState(TaskStateCode state, long lastId, AccountRouting accountRouting)
     {
-        return autoCommit((handle, dao) -> dao.findTasksByState(state.get(), lastId, 100));
+        Optional<String> accountFilter = accountRouting.getFilterSQLOpt();
+        if (accountFilter.isPresent()) {
+            return autoCommit((handle, dao) -> dao.findTasksByStateWithAccountFilter(state.get(), lastId, 100, accountFilter.get()));
+        }
+        else {
+            return autoCommit((handle, dao) -> dao.findTasksByState(state.get(), lastId, 100));
+        }
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
-    public List<TaskAttemptSummary> findRootTasksByStates(TaskStateCode[] states, long lastId)
+    public List<TaskAttemptSummary> findRootTasksByStates(TaskStateCode[] states, long lastId, AccountRouting accountRouting)
+    {
+        Optional<String> accountFilter = accountRouting.getFilterSQLOpt();
+        if (accountFilter.isPresent()) {
+            return findRootTasksByStatesWithAccountFilter(states, lastId, accountFilter.get());
+        }
+        else {
+            return findRootTasksByStates(states, lastId);
+        }
+    }
+
+    private List<TaskAttemptSummary> findRootTasksByStates(TaskStateCode[] states, long lastId)
     {
         return autoCommit((handle, dao) ->
                 handle.createQuery(
@@ -360,8 +400,43 @@ public class DatabaseSessionStoreManager
             );
     }
 
+    private List<TaskAttemptSummary> findRootTasksByStatesWithAccountFilter(TaskStateCode[] states, long lastId, String accountFilter)
+    {
+        return autoCommit((handle, dao) ->
+                handle.createQuery(
+                                "select id, attempt_id, state" +
+                                        " from tasks t" +
+                                        " where parent_id is null" +
+                                        " and state in (" +
+                                        Stream.of(states)
+                                                .map(it -> Short.toString(it.get())).collect(Collectors.joining(", ")) + ")" +
+                                        " and id > :lastId" +
+                                        " and exists ( select site_id from session_attempts a where t.attempt_id = a.id" +
+                                        " and " + accountFilter + " )" +
+                                        " order by id asc" +
+                                        " limit :limit"
+                        )
+                        .bind("lastId", lastId)
+                        .bind("limit", 100)
+                        .map(tasm)
+                        .list()
+        );
+    }
+
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
-    public List<Long> findDirectParentsOfBlockedTasks(long lastId)
+    public List<Long> findDirectParentsOfBlockedTasks(long lastId, AccountRouting accountRouting)
+    {
+        Optional<String> accountFilter = accountRouting.getFilterSQLOpt();
+        if (accountFilter.isPresent()) {
+            return findDirectParentsOfBlockedTasksWithAccountFilter(lastId, accountFilter.get());
+        }
+        else {
+            return findDirectParentsOfBlockedTasks(lastId);
+        }
+    }
+
+    private List<Long> findDirectParentsOfBlockedTasks(long lastId)
     {
         return autoCommit((handle, dao) ->
                 handle.createQuery(
@@ -379,6 +454,27 @@ public class DatabaseSessionStoreManager
             );
     }
 
+    private List<Long> findDirectParentsOfBlockedTasksWithAccountFilter(long lastId, String accountFilter)
+    {
+        return autoCommit((handle, dao) ->
+                handle.createQuery(
+                                "select distinct parent_id" +
+                                        " from tasks t" +
+                                        " where parent_id > :lastId" +
+                                        " and state = " + TaskStateCode.BLOCKED_CODE +
+                                        " and exists ( select site_id from session_attempts a where t.attempt_id = a.id" +
+                                        " and " + accountFilter + " )" +
+                                        " order by parent_id" +
+                                        " limit :limit"
+                        )
+                        .bind("lastId", lastId)
+                        .bind("limit", 100)
+                        .mapTo(Long.class)
+                        .list()
+        );
+    }
+
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public boolean requestCancelAttempt(long attemptId)
     {
@@ -423,18 +519,27 @@ public class DatabaseSessionStoreManager
         });
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
-    public int trySetRetryWaitingToReady()
+    public int trySetRetryWaitingToReady(AccountRouting accountRouting)
     {
-        return autoCommit((handle, dao) -> dao.trySetRetryWaitingToReady());
+        Optional<String> accountFilter = accountRouting.getFilterSQLOpt();
+        if (accountFilter.isPresent()) {
+            return autoCommit((handle, dao) -> dao.trySetRetryWaitingToReadyWithAccountFilter(accountFilter.get()));
+        }
+        else {
+            return autoCommit((handle, dao) -> dao.trySetRetryWaitingToReady());
+        }
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public <T> Optional<T> lockTaskIfExists(long taskId, TaskLockAction<T> func)
     {
         return lockTask(taskId, func, false);
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public <T> Optional<T> lockTaskIfNotLocked(long taskId, TaskLockAction<T> func)
     {
@@ -453,12 +558,14 @@ public class DatabaseSessionStoreManager
         });
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public <T> Optional<T> lockTaskIfExists(long taskId, TaskLockActionWithDetails<T> func)
     {
         return lockTaskWithDetails(taskId, func, false);
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public <T> Optional<T> lockTaskIfNotLocked(long taskId, TaskLockActionWithDetails<T> func)
     {
@@ -485,6 +592,7 @@ public class DatabaseSessionStoreManager
         });
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public void lockReadySessionMonitors(Instant currentTime, SessionMonitorAction func)
     {
@@ -519,6 +627,7 @@ public class DatabaseSessionStoreManager
         }
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public List<TaskRelation> getTaskRelations(long attemptId)
     {
@@ -535,6 +644,7 @@ public class DatabaseSessionStoreManager
             );
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public List<Config> getExportParams(List<Long> idList)
     {
@@ -554,6 +664,7 @@ public class DatabaseSessionStoreManager
         return sortConfigListByIdList(idList, list);
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public List<ParameterUpdate> getStoreParams(List<Long> idList)
     {
@@ -572,6 +683,7 @@ public class DatabaseSessionStoreManager
         return sortParameterUpdateListByIdList(idList, list);
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public List<Config> getErrors(List<Long> idList)
     {
@@ -646,6 +758,7 @@ public class DatabaseSessionStoreManager
         }
     }
 
+    @DigdagTimed(value = "dssm_", category = "db", appendMethodName = true)
     @Override
     public void lockReadyDelayedAttempts(Instant currentTime, DelayedAttemptAction func)
     {
@@ -686,6 +799,13 @@ public class DatabaseSessionStoreManager
             }
             throw first;
         }
+    }
+
+    //Only for test purpose
+    @VisibleForTesting
+    public TaskControlStore createTaskControlStore(Handle handle)
+    {
+        return new DatabaseTaskControlStore(handle);
     }
 
     private StoredTask getTaskById(Handle handle, long taskId)
@@ -794,6 +914,7 @@ public class DatabaseSessionStoreManager
             this.dao = handle.attach(Dao.class);
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         @Override
         public long getTaskCountOfAttempt(long attemptId)
         {
@@ -808,6 +929,7 @@ public class DatabaseSessionStoreManager
             return count;
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         @Override
         public long addSubtask(long attemptId, Task task)
         {
@@ -817,6 +939,7 @@ public class DatabaseSessionStoreManager
             return taskId;
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         @Override
         public long addResumedSubtask(long attemptId, long parentId,
                 TaskType taskType, TaskStateCode state, TaskStateFlags flags,
@@ -841,6 +964,7 @@ public class DatabaseSessionStoreManager
             return taskId;
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         @Override
         public void addResumingTasks(long attemptId, List<ResumingTask> tasks)
         {
@@ -860,6 +984,7 @@ public class DatabaseSessionStoreManager
             }
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         @Override
         public List<ResumingTask> getResumingTasksByNamePrefix(long attemptId, String fullNamePrefix)
         {
@@ -867,8 +992,37 @@ public class DatabaseSessionStoreManager
             return dao.findResumingTasksByNamePrefix(attemptId, fullNamePrefix + '%');
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
+        /**
+         * Filter the child task if it is generated sub task.
+         * Check the child task full name has '^sub' position later the parent full name.
+         * @param parentFullName
+         * @return
+         */
+        @VisibleForTesting
+        public Predicate<StoredTask> funcFilterGeneratedSubtasks(Optional<String>parentFullName)
+        {
+            Predicate<StoredTask> filterGeneratedSubtasks = (s) -> {
+                if (!parentFullName.isPresent()) {
+                    return true;
+                }
+                String pfname = parentFullName.get();
+                String chfname = s.getFullName();
+                int pfnameLen = pfname.length();
+
+                if (chfname.startsWith(pfname)
+                        && chfname.substring(pfnameLen).contains("^sub")) {
+                    return false;
+                }
+                else {
+                    return true;
+                }
+            };
+            return filterGeneratedSubtasks;
+        }
+
         @Override
-        public boolean copyInitialTasksForRetry(List<Long> recursiveChildrenIdList)
+        public boolean copyInitialTasksForRetry(List<Long> recursiveChildrenIdList, Optional<String>parentFullName)
         {
             List<StoredTask> tasks = handle.createQuery(
                     selectTaskDetailsQuery() + " where t.id " + inLargeIdListExpression(recursiveChildrenIdList) +
@@ -876,7 +1030,10 @@ public class DatabaseSessionStoreManager
                     " order by t.id asc" // to ensure that tasks are sorted in the newest order
                 )
                 .map(stm)
-                .list();
+                .list()
+                .stream()
+                .filter(funcFilterGeneratedSubtasks(parentFullName))
+                .collect(Collectors.toList());
             if (tasks.isEmpty()) {
                 return false;
             }
@@ -904,6 +1061,7 @@ public class DatabaseSessionStoreManager
             return true;
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         @Override
         public void addDependencies(long downstream, List<Long> upstreams)
         {
@@ -912,6 +1070,7 @@ public class DatabaseSessionStoreManager
             }
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         @Override
         public boolean isAnyProgressibleChild(long taskId)
         {
@@ -944,6 +1103,7 @@ public class DatabaseSessionStoreManager
                 .first() != null;
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         @Override
         public boolean isAnyErrorChild(long taskId)
         {
@@ -976,6 +1136,7 @@ public class DatabaseSessionStoreManager
                 .first() != null;
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         @Override
         public List<Config> collectChildrenErrors(long taskId)
         {
@@ -990,12 +1151,14 @@ public class DatabaseSessionStoreManager
                 .list();
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         public boolean setState(long taskId, TaskStateCode beforeState, TaskStateCode afterState)
         {
             long n = dao.setState(taskId, beforeState.get(), afterState.get());
             return n > 0;
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         @Override
         public boolean setStartedState(long taskId, TaskStateCode beforeState, TaskStateCode afterState)
         {
@@ -1003,12 +1166,14 @@ public class DatabaseSessionStoreManager
             return n > 0;
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         public boolean setDoneState(long taskId, TaskStateCode beforeState, TaskStateCode afterState)
         {
             long n = dao.setDoneState(taskId, beforeState.get(), afterState.get());
             return n > 0;
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         public boolean setErrorStateShortCircuit(long taskId, TaskStateCode beforeState, TaskStateCode afterState, Config error)
         {
             long n = dao.setDoneState(taskId, beforeState.get(), afterState.get());
@@ -1019,6 +1184,7 @@ public class DatabaseSessionStoreManager
             return false;
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         public boolean setPlannedStateSuccessful(long taskId, TaskStateCode beforeState, TaskStateCode afterState, TaskResult result)
         {
             long n = dao.setState(taskId, beforeState.get(), afterState.get());
@@ -1034,6 +1200,7 @@ public class DatabaseSessionStoreManager
             return false;
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         public boolean setSuccessStateShortCircuit(long taskId, TaskStateCode beforeState, TaskStateCode afterState, TaskResult result)
         {
             long n = dao.setState(taskId, beforeState.get(), afterState.get());
@@ -1049,6 +1216,7 @@ public class DatabaseSessionStoreManager
             return false;
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         public boolean setPlannedStateWithDelayedError(long taskId, TaskStateCode beforeState, TaskStateCode afterState, int newFlags, Optional<Config> updateError)
         {
             int n = handle.createStatement("update tasks" +
@@ -1069,6 +1237,7 @@ public class DatabaseSessionStoreManager
             return false;
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         public boolean setRetryWaitingState(long taskId, TaskStateCode beforeState, TaskStateCode afterState, int retryInterval, Config stateParams, Optional<Config> updateError)
         {
             int n = handle.createStatement("update tasks" +
@@ -1094,6 +1263,7 @@ public class DatabaseSessionStoreManager
             return false;
         }
 
+        @DigdagTimed(value = "dtcst_", category = "db", appendMethodName = true)
         public int trySetChildrenBlockedToReadyOrShortCircuitPlannedOrCanceled(long taskId)
         {
             return handle.createStatement("update tasks" +
@@ -1135,12 +1305,14 @@ public class DatabaseSessionStoreManager
             this.siteId = siteId;
         }
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
         public long getActiveAttemptCount()
         {
             return autoCommit((handle, dao) -> new DatabaseSessionControlStore(handle, siteId).getActiveAttemptCount());
         }
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
         public Optional<Instant> getLastExecutedSessionTime(
             int projectId, String workflowName,
@@ -1149,6 +1321,7 @@ public class DatabaseSessionStoreManager
             return autoCommit((handle, dao) -> new DatabaseSessionControlStore(handle, siteId).getLastExecutedSessionTime(projectId, workflowName, beforeThisSessionTime));
         }
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
         public <T> T sessionTransaction(SessionTransactionAction<T> func)
                 throws Exception
@@ -1158,6 +1331,7 @@ public class DatabaseSessionStoreManager
             }, Exception.class);
         }
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
         public <T> T putAndLockSession(Session session, SessionLockAction<T> func)
             throws ResourceConflictException, ResourceNotFoundException
@@ -1168,12 +1342,17 @@ public class DatabaseSessionStoreManager
             }, ResourceConflictException.class, ResourceNotFoundException.class);
         }
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
-        public List<StoredSessionWithLastAttempt> getSessions(int pageSize, Optional<Long> lastId)
+        public List<StoredSessionWithLastAttempt> getSessions(
+                int pageSize,
+                Optional<Long> lastId,
+                AccessController.ListFilter acFilter)
         {
-            return autoCommit((handle, dao) -> dao.getSessions(siteId, pageSize, lastId.or(Long.MAX_VALUE)));
+            return autoCommit((handle, dao) -> dao.getSessions(siteId, pageSize, lastId.or(Long.MAX_VALUE), acFilter.getSql()));
         }
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
         public StoredSessionWithLastAttempt getSessionById(long sessionId)
                 throws ResourceNotFoundException
@@ -1183,63 +1362,95 @@ public class DatabaseSessionStoreManager
                     "session id=%d", sessionId);
         }
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
-        public List<StoredSessionWithLastAttempt> getSessionsOfWorkflowByName(int projectId, String workflowName, int pageSize, Optional<Long> lastId)
+        public List<StoredSessionWithLastAttempt> getSessionsOfWorkflowByName(
+                int projectId,
+                String workflowName,
+                int pageSize,
+                Optional<Long> lastId,
+                AccessController.ListFilter acFilter)
         {
-            return autoCommit((handle, dao) -> dao.getSessionsOfWorkflowByName(siteId, projectId, workflowName, pageSize, lastId.or(Long.MAX_VALUE)));
+            return autoCommit((handle, dao) -> dao.getSessionsOfWorkflowByName(siteId, projectId, workflowName, pageSize, lastId.or(Long.MAX_VALUE), acFilter.getSql()));
         }
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
-        public List<StoredSessionAttemptWithSession> getAttempts(boolean withRetriedAttempts, int pageSize, Optional<Long> lastId)
-        {
-            if (withRetriedAttempts) {
-                return autoCommit((handle, dao) -> dao.getAttemptsWithRetries(siteId, pageSize, lastId.or(Long.MAX_VALUE)));
-            }
-            else {
-                return autoCommit((handle, dao) -> dao.getAttempts(siteId, pageSize, lastId.or(Long.MAX_VALUE)));
-            }
-        }
-
-        @Override
-        public List<StoredSessionAttemptWithSession> getAttemptsOfProject(boolean withRetriedAttempts, int projectId, int pageSize, Optional<Long> lastId)
-        {
-            if (withRetriedAttempts) {
-                return autoCommit((handle, dao) -> dao.getAttemptsOfProjectWithRetries(siteId, projectId, pageSize, lastId.or(Long.MAX_VALUE)));
-            }
-            else {
-                return autoCommit((handle, dao) -> dao.getAttemptsOfProject(siteId, projectId, pageSize, lastId.or(Long.MAX_VALUE)));
-            }
-        }
-
-        @Override
-        public List<StoredSessionWithLastAttempt> getSessionsOfProject(int projectId, int pageSize, Optional<Long> lastId)
-        {
-            return autoCommit((handle, dao) -> dao.getSessionsOfProject(siteId, projectId, pageSize, lastId.or(Long.MAX_VALUE)));
-        }
-
-        @Override
-        public List<StoredSessionAttemptWithSession> getAttemptsOfWorkflow(boolean withRetriedAttempts, int projectId, String workflowName, int pageSize, Optional<Long> lastId)
+        public List<StoredSessionAttemptWithSession> getAttempts(
+                boolean withRetriedAttempts,
+                int pageSize,
+                Optional<Long> lastId,
+                AccessController.ListFilter filter)
         {
             if (withRetriedAttempts) {
-                return autoCommit((handle, dao) -> dao.getAttemptsOfWorkflowWithRetries(siteId, projectId, workflowName, pageSize, lastId.or(Long.MAX_VALUE)));
+                return autoCommit((handle, dao) -> dao.getAttemptsWithRetries(siteId, pageSize, lastId.or(Long.MAX_VALUE), filter.getSql()));
             }
             else {
-                return autoCommit((handle, dao) -> dao.getAttemptsOfWorkflow(siteId, projectId, workflowName, pageSize, lastId.or(Long.MAX_VALUE)));
+                return autoCommit((handle, dao) -> dao.getAttempts(siteId, pageSize, lastId.or(Long.MAX_VALUE), filter.getSql()));
             }
         }
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
+        @Override
+        public List<StoredSessionAttemptWithSession> getAttemptsOfProject(
+                boolean withRetriedAttempts,
+                int projectId,
+                int pageSize,
+                Optional<Long> lastId,
+                AccessController.ListFilter filter)
+        {
+            if (withRetriedAttempts) {
+                return autoCommit((handle, dao) -> dao.getAttemptsOfProjectWithRetries(siteId, projectId, pageSize, lastId.or(Long.MAX_VALUE), filter.getSql()));
+            }
+            else {
+                return autoCommit((handle, dao) -> dao.getAttemptsOfProject(siteId, projectId, pageSize, lastId.or(Long.MAX_VALUE), filter.getSql()));
+            }
+        }
+
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
+        @Override
+        public List<StoredSessionWithLastAttempt> getSessionsOfProject(
+                int projectId,
+                int pageSize,
+                Optional<Long> lastId,
+                AccessController.ListFilter acFilter)
+        {
+            return autoCommit((handle, dao) -> dao.getSessionsOfProject(siteId, projectId, pageSize, lastId.or(Long.MAX_VALUE), acFilter.getSql()));
+        }
+
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
+        @Override
+        public List<StoredSessionAttemptWithSession> getAttemptsOfWorkflow(
+                boolean withRetriedAttempts,
+                int projectId,
+                String workflowName,
+                int pageSize,
+                Optional<Long> lastId,
+                AccessController.ListFilter filter)
+        {
+            if (withRetriedAttempts) {
+                return autoCommit((handle, dao) -> dao.getAttemptsOfWorkflowWithRetries(siteId, projectId, workflowName, pageSize, lastId.or(Long.MAX_VALUE), filter.getSql()));
+            }
+            else {
+                return autoCommit((handle, dao) -> dao.getAttemptsOfWorkflow(siteId, projectId, workflowName, pageSize, lastId.or(Long.MAX_VALUE), filter.getSql()));
+            }
+        }
+
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
         public List<StoredSessionAttemptWithSession> getActiveAttemptsOfWorkflow(int projectId, String workflowName, int pageSize, Optional<Long> lastId)
         {
             return autoCommit((handle, dao) -> dao.getActiveAttemptsOfWorkflow(siteId, projectId, workflowName, pageSize, lastId.or(Long.MAX_VALUE)));
         }
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
         public List<StoredSessionAttempt> getAttemptsOfSession(long sessionId, int pageSize, Optional<Long> lastId)
         {
             return autoCommit((handle, dao) -> dao.getAttemptsOfSessionWithRetries(siteId, sessionId, pageSize, lastId.or(Long.MAX_VALUE)));
         }
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
         public StoredSessionAttemptWithSession getAttemptById(long attemptId)
             throws ResourceNotFoundException
@@ -1249,6 +1460,7 @@ public class DatabaseSessionStoreManager
                     "session attempt id=%d", attemptId);
         }
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
         public StoredSessionAttemptWithSession getLastAttemptByName(int projectId, String workflowName, Instant sessionTime)
             throws ResourceNotFoundException
@@ -1258,6 +1470,7 @@ public class DatabaseSessionStoreManager
                     "session time=%s in project id=%d workflow name=%s", sessionTime, projectId, workflowName);
         }
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
         public StoredSessionAttemptWithSession getAttemptByName(int projectId, String workflowName, Instant sessionTime, String retryAttemptName)
             throws ResourceNotFoundException
@@ -1267,6 +1480,7 @@ public class DatabaseSessionStoreManager
                     "session attempt name=%s in session project id=%d workflow name=%s time=%s", retryAttemptName, projectId, workflowName, sessionTime);
         }
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
         public List<StoredSessionAttemptWithSession> getOtherAttempts(long attemptId)
             throws ResourceNotFoundException
@@ -1297,6 +1511,7 @@ public class DatabaseSessionStoreManager
         //        .list();
         //}
 
+        @DigdagTimed(value = "dsst_", category = "db", appendMethodName = true)
         @Override
         public List<ArchivedTask> getTasksOfAttempt(long attemptId)
         {
@@ -1341,6 +1556,7 @@ public class DatabaseSessionStoreManager
             this.dao = handle.attach(dao(databaseType));
         }
 
+        @DigdagTimed(value = "dscst_", category = "db", appendMethodName = true)
         @Override
         public StoredSessionAttempt insertAttempt(long sessionId, int projId, SessionAttempt attempt)
             throws ResourceConflictException, ResourceNotFoundException
@@ -1363,6 +1579,7 @@ public class DatabaseSessionStoreManager
             }
         }
 
+        @DigdagTimed(value = "dscst_", category = "db", appendMethodName = true)
         @Override
         public StoredSessionAttempt insertDelayedAttempt(long sessionId, int projId, SessionAttempt attempt,
                 Optional<Long> dependentSessionId)
@@ -1373,6 +1590,7 @@ public class DatabaseSessionStoreManager
             return stored;
         }
 
+        @DigdagTimed(value = "dscst_", category = "db", appendMethodName = true)
         @Override
         public long getActiveAttemptCount()
         {
@@ -1386,6 +1604,7 @@ public class DatabaseSessionStoreManager
                 .first();
         }
 
+        @DigdagTimed(value = "dscst_", category = "db", appendMethodName = true)
         @Override
         public Optional<Instant> getLastExecutedSessionTime(
                 int projectId, String workflowName,
@@ -1396,6 +1615,7 @@ public class DatabaseSessionStoreManager
                 .transform(seconds -> Instant.ofEpochSecond(seconds));
         }
 
+        @DigdagTimed(value = "dscst_", category = "db", appendMethodName = true)
         @Override
         public StoredSessionAttempt getLastAttempt(long sessionId)
             throws ResourceNotFoundException
@@ -1405,12 +1625,14 @@ public class DatabaseSessionStoreManager
                     "latest attempt of session id=%d", sessionId);
         }
 
+        @DigdagTimed(value = "dscst_", category = "db", appendMethodName = true)
         @Override
         public Optional<StoredSessionAttempt> getLastAttemptIfExists(long sessionId)
         {
             return Optional.fromNullable(dao.getLastAttemptInternal(sessionId));
         }
 
+        @DigdagTimed(value = "dscst_", category = "db", appendMethodName = true)
         @Override
         public <T> T insertRootTask(long attemptId, Task task, SessionBuilderAction<T> func)
         {
@@ -1420,6 +1642,7 @@ public class DatabaseSessionStoreManager
             return func.call(new DatabaseTaskControlStore(handle), taskId);
         }
 
+        @DigdagTimed(value = "dscst_", category = "db", appendMethodName = true)
         @Override
         public void insertMonitors(long attemptId, List<SessionMonitor> monitors)
         {
@@ -1428,6 +1651,7 @@ public class DatabaseSessionStoreManager
             }
         }
 
+        @DigdagTimed(value = "dscst_", category = "db", appendMethodName = true)
         @Override
         public <T> T putAndLockSession(Session session, SessionLockAction<T> func)
             throws ResourceConflictException, ResourceNotFoundException
@@ -1488,6 +1712,7 @@ public class DatabaseSessionStoreManager
             this.dao = handle.attach(dao(databaseType));
         }
 
+        @DigdagTimed(value = "ddacst_", category = "db", appendMethodName = true)
         @Override
         public <T> T lockSessionOfAttempt(long attemptId, DelayedSessionLockAction<T> func)
             throws ResourceConflictException, ResourceNotFoundException, ResourceLimitExceededException
@@ -1503,12 +1728,14 @@ public class DatabaseSessionStoreManager
             return func.call(new DatabaseSessionControlStore(handle, 0), attempt);
         }
 
+        @DigdagTimed(value = "ddacst_", category = "db", appendMethodName = true)
         @Override
         public void delayDelayedAttempt(long attemptId, Instant nextRunTime)
         {
             dao.updateNextDelayedAttemptRunTime(attemptId, nextRunTime.getEpochSecond());
         }
 
+        @DigdagTimed(value = "ddacst_", category = "db", appendMethodName = true)
         @Override
         public void completeDelayedAttempt(long attemptId)
         {
@@ -1516,17 +1743,24 @@ public class DatabaseSessionStoreManager
         }
     }
 
+    @UseStringTemplate3StatementLocator
     public interface H2Dao
             extends Dao
     {
         @SqlQuery("select s.*, sa.site_id, sa.attempt_name, sa.workflow_definition_id, sa.state_flags, sa.timezone, sa.params, sa.created_at, sa.finished_at, sa.index" +
                 " from sessions s" +
                 " join session_attempts sa on sa.id = s.last_attempt_id" +
-                " where s.project_id in (select id from projects where site_id = :siteId)" +
-                " and s.id < :lastId" +
+                " join projects proj on proj.id = s.project_id" +
+                " where s.project_id in (select p.id from projects p where p.site_id = :siteId)" +
+                " and s.id \\< :lastId" +
+                " and <acFilter>" +
                 " order by s.id desc" +
                 " limit :limit")
-        List<StoredSessionWithLastAttempt> getSessions(@Bind("siteId") int siteId, @Bind("limit") int limit, @Bind("lastId") long lastId);
+        List<StoredSessionWithLastAttempt> getSessions(
+                @Bind("siteId") int siteId,
+                @Bind("limit") int limit,
+                @Bind("lastId") long lastId,
+                @Define("acFilter") String acFilter);
 
         // h2's MERGE doesn't reutrn generated id when conflicting row already exists
         @SqlUpdate("merge into sessions" +
@@ -1550,6 +1784,7 @@ public class DatabaseSessionStoreManager
         Long lockTaskIfNotLocked(@Bind("id") long taskId);
     }
 
+    @UseStringTemplate3StatementLocator
     public interface PgDao
             extends Dao
     {
@@ -1558,11 +1793,17 @@ public class DatabaseSessionStoreManager
         @SqlQuery("select s.*, sa.site_id, sa.attempt_name, sa.workflow_definition_id, sa.state_flags, sa.timezone, sa.params, sa.created_at, sa.finished_at, sa.index" +
                 " from sessions s" +
                 " join session_attempts sa on sa.id = s.last_attempt_id" +
-                " where s.project_id = any(array(select id from projects where site_id = :siteId))" +
-                " and s.id < :lastId" +
+                " join projects proj on proj.id = s.project_id" +
+                " where s.project_id = any(array(select p.id from projects p where p.site_id = :siteId))" +
+                " and s.id \\< :lastId" +
+                " and <acFilter>" +
                 " order by s.id desc" +
                 " limit :limit")
-        List<StoredSessionWithLastAttempt> getSessions(@Bind("siteId") int siteId, @Bind("limit") int limit, @Bind("lastId") long lastId);
+        List<StoredSessionWithLastAttempt> getSessions(
+                @Bind("siteId") int siteId,
+                @Bind("limit") int limit,
+                @Bind("lastId") long lastId,
+                @Define("acFilter") String acFilter);
 
         @SqlQuery("insert into sessions" +
                 " (project_id, workflow_name, session_time)" +
@@ -1593,7 +1834,11 @@ public class DatabaseSessionStoreManager
         @SqlQuery("select now() as date")
         Instant now();
 
-        List<StoredSessionWithLastAttempt> getSessions(@Bind("siteId") int siteId, @Bind("limit") int limit, @Bind("lastId") long lastId);
+        List<StoredSessionWithLastAttempt> getSessions(
+                @Bind("siteId") int siteId,
+                @Bind("limit") int limit,
+                @Bind("lastId") long lastId,
+                @Define("acFilter") String acFilter);
 
         @SqlQuery("select s.*, sa.site_id, sa.attempt_name, sa.workflow_definition_id, sa.state_flags, sa.timezone, sa.params, sa.created_at, sa.finished_at, sa.index" +
                 " from sessions s" +
@@ -1605,86 +1850,143 @@ public class DatabaseSessionStoreManager
         @SqlQuery("select s.*, sa.site_id, sa.attempt_name, sa.workflow_definition_id, sa.state_flags, sa.timezone, sa.params, sa.created_at, sa.finished_at, sa.index" +
                 " from sessions s" +
                 " join session_attempts sa on sa.id = s.last_attempt_id" +
+                " join projects proj on proj.id = s.project_id" +
                 " where s.project_id = :projId" +
                 " and sa.site_id = :siteId" +
-                " and s.id < :lastId" +
+                " and s.id \\< :lastId" +
+                " and <acFilter>" +
                 " order by s.id desc" +
                 " limit :limit")
-        List<StoredSessionWithLastAttempt> getSessionsOfProject(@Bind("siteId") int siteId, @Bind("projId") int projId, @Bind("limit") int limit, @Bind("lastId") long lastId);
+        List<StoredSessionWithLastAttempt> getSessionsOfProject(
+                @Bind("siteId") int siteId,
+                @Bind("projId") int projId,
+                @Bind("limit") int limit,
+                @Bind("lastId") long lastId,
+                @Define("acFilter") String acFilter);
 
         @SqlQuery("select s.*, sa.site_id, sa.attempt_name, sa.workflow_definition_id, sa.state_flags, sa.timezone, sa.params, sa.created_at, sa.finished_at, sa.index" +
                 " from sessions s" +
                 " join session_attempts sa on sa.id = s.last_attempt_id" +
+                " join projects proj on proj.id = s.project_id" +
                 " where s.project_id = :projId" +
                 " and s.workflow_name = :workflowName" +
                 " and sa.site_id = :siteId" +
-                " and s.id < :lastId" +
+                " and s.id \\< :lastId" +
+                " and <acFilter>" +
                 " order by s.id desc" +
                 " limit :limit")
-        List<StoredSessionWithLastAttempt> getSessionsOfWorkflowByName(@Bind("siteId") int siteId, @Bind("projId") int projId, @Bind("workflowName") String workflowName, @Bind("limit") int limit, @Bind("lastId") long lastId);
+        List<StoredSessionWithLastAttempt> getSessionsOfWorkflowByName(
+                @Bind("siteId") int siteId,
+                @Bind("projId") int projId,
+                @Bind("workflowName") String workflowName,
+                @Bind("limit") int limit,
+                @Bind("lastId") long lastId,
+                @Define("acFilter") String acFilter);
 
         @SqlQuery("select sa.*, s.session_uuid, s.workflow_name, s.session_time" +
                 " from session_attempts sa" +
                 " join sessions s on s.last_attempt_id = sa.id" +
+                " join projects proj on proj.id = sa.project_id" +
                 " where sa.site_id = :siteId" +
-                " and sa.id < :lastId" +
+                " and sa.id \\< :lastId" +
+                " and <acFilter>" +
                 " order by sa.id desc" +
                 " limit :limit")
-        List<StoredSessionAttemptWithSession> getAttempts(@Bind("siteId") int siteId, @Bind("limit") int limit, @Bind("lastId") long lastId);
+        List<StoredSessionAttemptWithSession> getAttempts(
+                @Bind("siteId") int siteId,
+                @Bind("limit") int limit,
+                @Bind("lastId") long lastId,
+                @Define("acFilter") String acFilter);
 
         @SqlQuery("select sa.*, s.session_uuid, s.workflow_name, s.session_time" +
                 " from session_attempts sa" +
                 " join sessions s on s.id = sa.session_id" +
+                " join projects proj on proj.id = sa.project_id" +
                 " where sa.site_id = :siteId" +
                 " and s.last_attempt_id is not null" +
-                " and sa.id < :lastId" +
+                " and sa.id \\< :lastId" +
+                " and <acFilter>" +
                 " order by sa.id desc" +
                 " limit :limit")
-        List<StoredSessionAttemptWithSession> getAttemptsWithRetries(@Bind("siteId") int siteId, @Bind("limit") int limit, @Bind("lastId") long lastId);
+        List<StoredSessionAttemptWithSession> getAttemptsWithRetries(
+                @Bind("siteId") int siteId,
+                @Bind("limit") int limit,
+                @Bind("lastId") long lastId,
+                @Define("acFilter") String acFilter);
 
         @SqlQuery("select sa.*, s.session_uuid, s.workflow_name, s.session_time" +
                 " from session_attempts sa" +
                 " join sessions s on s.last_attempt_id = sa.id" +
+                " join projects proj on proj.id = sa.project_id" +
                 " where sa.project_id = :projId" +
                 " and sa.site_id = :siteId" +
-                " and sa.id < :lastId" +
+                " and sa.id \\< :lastId" +
+                " and <acFilter>" +
                 " order by sa.id desc" +
                 " limit :limit")
-        List<StoredSessionAttemptWithSession> getAttemptsOfProject(@Bind("siteId") int siteId, @Bind("projId") int projId, @Bind("limit") int limit, @Bind("lastId") long lastId);
+        List<StoredSessionAttemptWithSession> getAttemptsOfProject(
+                @Bind("siteId") int siteId,
+                @Bind("projId") int projId,
+                @Bind("limit") int limit,
+                @Bind("lastId") long lastId,
+                @Define("acFilter") String acFilter);
 
         @SqlQuery("select sa.*, s.session_uuid, s.workflow_name, s.session_time" +
                 " from session_attempts sa" +
                 " join sessions s on s.id = sa.session_id" +
+                " join projects proj on proj.id = sa.project_id" +
                 " where sa.project_id = :projId" +
                 " and sa.site_id = :siteId" +
                 " and s.last_attempt_id is not null" +
-                " and sa.id < :lastId" +
+                " and sa.id \\< :lastId" +
+                " and <acFilter>" +
                 " order by sa.id desc" +
                 " limit :limit")
-        List<StoredSessionAttemptWithSession> getAttemptsOfProjectWithRetries(@Bind("siteId") int siteId, @Bind("projId") int projId, @Bind("limit") int limit, @Bind("lastId") long lastId);
+        List<StoredSessionAttemptWithSession> getAttemptsOfProjectWithRetries(
+                @Bind("siteId") int siteId,
+                @Bind("projId") int projId,
+                @Bind("limit") int limit,
+                @Bind("lastId") long lastId,
+                @Define("acFilter") String acFilter);
 
         @SqlQuery("select sa.*, s.session_uuid, s.workflow_name, s.session_time" +
                 " from session_attempts sa" +
                 " join sessions s on s.last_attempt_id = sa.id" +
+                " join projects proj on proj.id = sa.project_id" +
                 " where s.project_id = :projectId" +
                 " and s.workflow_name = :workflowName" +
                 " and sa.site_id = :siteId" +
-                " and sa.id < :lastId" +
+                " and sa.id \\< :lastId" +
+                " and <acFilter>" +
                 " order by sa.id desc" +
                 " limit :limit")
-        List<StoredSessionAttemptWithSession> getAttemptsOfWorkflow(@Bind("siteId") int siteId, @Bind("projectId") int projectId, @Bind("workflowName") String workflowName, @Bind("limit") int limit, @Bind("lastId") long lastId);
+        List<StoredSessionAttemptWithSession> getAttemptsOfWorkflow(
+                @Bind("siteId") int siteId,
+                @Bind("projectId") int projectId,
+                @Bind("workflowName") String workflowName,
+                @Bind("limit") int limit,
+                @Bind("lastId") long lastId,
+                @Define("acFilter") String acFilter);
 
         @SqlQuery("select sa.*, s.session_uuid, s.workflow_name, s.session_time" +
                 " from session_attempts sa" +
                 " join sessions s on s.id = sa.session_id" +
+                " join projects proj on proj.id = sa.project_id" +
                 " where s.project_id = :projectId" +
                 " and s.workflow_name = :workflowName" +
                 " and sa.site_id = :siteId" +
                 " and s.last_attempt_id is not null" +
-                " and sa.id < :lastId" +
+                " and sa.id \\< :lastId" +
+                " and <acFilter>" +
                 " order by sa.id desc" +
                 " limit :limit")
-        List<StoredSessionAttemptWithSession> getAttemptsOfWorkflowWithRetries(@Bind("siteId") int siteId, @Bind("projectId") int projectId, @Bind("workflowName") String workflowName, @Bind("limit") int limit, @Bind("lastId") long lastId);
+        List<StoredSessionAttemptWithSession> getAttemptsOfWorkflowWithRetries(
+                @Bind("siteId") int siteId,
+                @Bind("projectId") int projectId,
+                @Bind("workflowName") String workflowName,
+                @Bind("limit") int limit,
+                @Bind("lastId") long lastId,
+                @Define("acFilter") String acFilter);
 
         @SqlQuery("select sa.*, s.session_uuid, s.workflow_name, s.session_time" +
                 " from session_attempts sa" +
@@ -1693,7 +1995,7 @@ public class DatabaseSessionStoreManager
                 " and s.workflow_name = :workflowName" +
                 " and sa.state_flags = 0" +
                 " and sa.site_id = :siteId" +
-                " and sa.id < :lastId" +
+                " and sa.id \\< :lastId" +
                 " order by sa.id desc" +
                 " limit :limit")
         List<StoredSessionAttemptWithSession> getActiveAttemptsOfWorkflow(@Bind("siteId") int siteId, @Bind("projectId") int projectId, @Bind("workflowName") String workflowName, @Bind("limit") int limit, @Bind("lastId") long lastId);
@@ -1701,7 +2003,7 @@ public class DatabaseSessionStoreManager
         @SqlQuery("select * from session_attempts" +
                 " where session_id = :sessionId" +
                 " and site_id = :siteId" +
-                " and id < :lastId" +
+                " and id \\< :lastId" +
                 " order by id desc" +
                 " limit :limit")
         List<StoredSessionAttempt> getAttemptsOfSessionWithRetries(@Bind("siteId") int siteId, @Bind("sessionId") long wfId, @Bind("limit") int limit, @Bind("lastId") long lastId);
@@ -1765,8 +2067,8 @@ public class DatabaseSessionStoreManager
 
         @SqlQuery("select * from session_attempts" +
                 " where state_flags = 0" +
-                " and created_at < :createdBefore" +
-                " and id > :lastId" +
+                " and created_at \\< :createdBefore" +
+                " and id \\> :lastId" +
                 " order by id asc" +
                 " limit :limit")
         List<StoredSessionAttempt> findActiveAttemptsCreatedBefore(@Bind("createdBefore") Timestamp createdBefore, @Bind("lastId") long lastId, @Bind("limit") int limit);
@@ -1787,7 +2089,7 @@ public class DatabaseSessionStoreManager
         @SqlQuery("select session_time from sessions" +
                 " where project_id = :projectId" +
                 " and workflow_name = :workflowName" +
-                " and session_time < :beforeThisSessionTime" +
+                " and session_time \\< :beforeThisSessionTime" +
                 " order by session_time desc" +
                 " limit 1")
         Long getLastExecutedSessionTime(@Bind("projectId") int projectId, @Bind("workflowName") String workflowName, @Bind("beforeThisSessionTime") long beforeThisSessionTime);
@@ -1821,8 +2123,14 @@ public class DatabaseSessionStoreManager
         @GetGeneratedKeys
         long insertSessionMonitor(@Bind("attemptId") long attemptId, @Bind("nextRunTime") long nextRunTime, @Bind("type") String type, @Bind("config") Config config);
 
-        @SqlQuery("select id from tasks where state = :state limit :limit")
-        List<Long> findAllTaskIdsByState(@Bind("state") short state, @Bind("limit") int limit);
+        @SqlQuery("select id from tasks where state = :state <random> limit :limit")
+        List<Long> findAllTaskIdsByState(@Bind("state") short state, @Bind("limit") int limit, @Define("random") String random);
+
+        @SqlQuery("select id from tasks where state = :state " +
+                " and exists ( select site_id from session_attempts a where tasks.attempt_id = a.id" +
+                "   and <accountFilter> )" +
+                " <random> limit :limit")
+        List<Long> findAllTaskIdsByStateWithAccountFilter(@Bind("state") short state, @Bind("limit") int limit, @Define("random") String random, @Define("accountFilter") String accountFilter);
 
         @SqlQuery("select id, session_id, state_flags, index from session_attempts where id = :attemptId for update")
         SessionAttemptSummary lockAttempt(@Bind("attemptId") long attemptId);
@@ -1883,7 +2191,7 @@ public class DatabaseSessionStoreManager
 
         @SqlQuery("select id, attempt_id, parent_id, state, updated_at" +
                 " from tasks" +
-                " where updated_at > :updatedSince" +
+                " where updated_at \\> :updatedSince" +
                 " or (updated_at = :updatedSince and id > :lastId)" +
                 " order by updated_at asc, id asc" +
                 " limit :limit")
@@ -1892,11 +2200,21 @@ public class DatabaseSessionStoreManager
         @SqlQuery("select id" +
                 " from tasks" +
                 " where state = :state" +
-                " and id > :lastId" +
+                " and id \\> :lastId" +
                 " order by id asc" +
                 //" order by updated_at asc, id asc" +
                 " limit :limit")
         List<Long> findTasksByState(@Bind("state") short state, @Bind("lastId") long lastId, @Bind("limit") int limit);
+
+        @SqlQuery("select id" +
+                " from tasks" +
+                " where state = :state" +
+                " and id \\> :lastId" +
+                " and exists ( select site_id from session_attempts a where tasks.attempt_id = a.id" +
+                " and <accountFilter> )" +
+                " order by id asc" +
+                " limit :limit")
+        List<Long> findTasksByStateWithAccountFilter(@Bind("state") short state, @Bind("lastId") long lastId, @Bind("limit") int limit, @Define("accountFilter") String accountFilter);
 
         @SqlQuery("select id from tasks" +
                 " where id = :id" +
@@ -1947,11 +2265,19 @@ public class DatabaseSessionStoreManager
         @SqlUpdate("update tasks" +
                 " set updated_at = now(), retry_at = NULL, state = " + TaskStateCode.READY_CODE +
                 " where state in (" + TaskStateCode.RETRY_WAITING_CODE +"," + TaskStateCode.GROUP_RETRY_WAITING_CODE + ")" +
-                " and retry_at <= now()")
+                " and retry_at \\<= now()")
         int trySetRetryWaitingToReady();
 
+        @SqlUpdate("update tasks" +
+                " set updated_at = now(), retry_at = NULL, state = " + TaskStateCode.READY_CODE +
+                " where state in (" + TaskStateCode.RETRY_WAITING_CODE +"," + TaskStateCode.GROUP_RETRY_WAITING_CODE + ")" +
+                " and retry_at \\<= now()" +
+                " and exists ( select site_id from session_attempts a where tasks.attempt_id = a.id" +
+                " and <accountFilter> )" )
+        int trySetRetryWaitingToReadyWithAccountFilter(@Define("accountFilter") String accountFilter);
+
         @SqlQuery("select * from session_monitors" +
-                " where next_run_time <= :currentTime" +
+                " where next_run_time \\<= :currentTime" +
                 " limit :limit" +
                 " for update")
         List<StoredSessionMonitor> lockReadySessionMonitors(@Bind("currentTime") long currentTime, @Bind("limit") int limit);

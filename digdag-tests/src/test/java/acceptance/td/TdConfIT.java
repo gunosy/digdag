@@ -36,8 +36,7 @@ import static java.util.Collections.emptyList;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.isEmptyOrNullString;
 import static org.hamcrest.Matchers.not;
-import static org.junit.Assert.assertThat;
-import static org.junit.Assume.assumeThat;
+import static org.hamcrest.MatcherAssert.assertThat;
 import static utils.TestUtils.main;
 
 public class TdConfIT
@@ -57,7 +56,7 @@ public class TdConfIT
     public void setUp()
             throws Exception
     {
-        assumeThat(TD_API_KEY, not(isEmptyOrNullString()));
+        assertThat(TD_API_KEY, not(isEmptyOrNullString()));
         tdConf = folder.newFolder().toPath().resolve("td.conf");
         digdagConf = folder.newFolder().toPath().resolve("digdag");
         Files.write(digdagConf, emptyList());
@@ -149,7 +148,7 @@ public class TdConfIT
 
         assertThat(requests.isEmpty(), is(false));
         for (FullHttpRequest request : requests) {
-            assertThat(request.getUri(), is("http://foo.baz.bar:80/api/workflows"));
+            assertThat(request.getUri(), is("http://foo.baz.bar:80/api/workflows?count=100&order=asc"));
             assertThat(request.headers().get(AUTHORIZATION), is("TD1 " + MOCK_TD_API_KEY));
         }
     }
@@ -177,7 +176,7 @@ public class TdConfIT
 
         assertThat(requests.isEmpty(), is(false));
         for (FullHttpRequest request : requests) {
-            assertThat(request.getUri(), is("http://baz.quux:80/api/workflows"));
+            assertThat(request.getUri(), is("http://baz.quux:80/api/workflows?count=100&order=asc"));
             assertThat(request.headers().get(AUTHORIZATION), is("FOO " + MOCK_TD_API_KEY));
         }
     }
@@ -205,7 +204,7 @@ public class TdConfIT
 
         assertThat(requests.isEmpty(), is(false));
         for (FullHttpRequest request : requests) {
-            assertThat(request.getUri(), is("http://baz.quux:80/api/workflows"));
+            assertThat(request.getUri(), is("http://baz.quux:80/api/workflows?count=100&order=asc"));
             assertThat(request.headers().get(AUTHORIZATION), is("FOO " + MOCK_TD_API_KEY));
         }
     }

@@ -3,7 +3,6 @@ package acceptance.td;
 import com.google.api.client.googleapis.json.GoogleJsonResponseException;
 import com.google.api.client.http.HttpResponseException;
 import com.google.api.client.http.HttpStatusCodes;
-import com.google.common.base.Throwables;
 import com.google.api.services.bigquery.Bigquery;
 import com.google.api.services.bigquery.model.Dataset;
 import com.google.api.services.bigquery.model.DatasetList;
@@ -14,7 +13,9 @@ import com.google.api.services.bigquery.model.TableReference;
 import com.google.api.services.storage.Storage;
 import com.google.api.services.storage.model.Objects;
 import com.google.api.services.storage.model.StorageObject;
+import com.google.common.base.Optional;
 import io.digdag.client.DigdagClient;
+import io.digdag.commons.ThrowablesUtil;
 import io.digdag.util.RetryExecutor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,7 +28,7 @@ import java.util.function.Predicate;
 
 import static io.digdag.util.RetryExecutor.retryExecutor;
 import static org.hamcrest.Matchers.is;
-import static org.junit.Assert.assertThat;
+import static org.hamcrest.MatcherAssert.assertThat;
 
 public class GcpUtil
 {
@@ -35,6 +36,7 @@ public class GcpUtil
 
     static final String GCP_CREDENTIAL = System.getenv().getOrDefault("GCP_CREDENTIAL", "");
     static final String GCS_TEST_BUCKET = System.getenv().getOrDefault("GCS_TEST_BUCKET", "");
+    static final String GCS_TEST_BUCKET_ASIA = System.getenv().getOrDefault("GCS_TEST_BUCKET_ASIA", "");
 
     static final String GCP_PROJECT_ID;
 
@@ -55,7 +57,7 @@ public class GcpUtil
             }
         }
         catch (IOException e) {
-            throw Throwables.propagate(e);
+            throw ThrowablesUtil.propagate(e);
         }
     }
 
@@ -138,6 +140,18 @@ public class GcpUtil
         return bq.tables().insert(projectId, datasetId, table).execute();
     }
 
+    static Dataset createDataset(Bigquery bq, String projectId, String datasetId, String location)
+            throws IOException, RetryExecutor.RetryGiveupException
+    {
+        Dataset dataset = new Dataset()
+                .setDatasetReference(new DatasetReference()
+                        .setDatasetId(datasetId))
+                .setLocation(location);
+        Dataset created = createDataset(bq, projectId, dataset);
+        assertThat(datasetExists(bq, projectId, datasetId), is(true));
+        return created;
+    }
+
     static Dataset createDataset(Bigquery bq, String projectId, String datasetId)
             throws IOException, RetryExecutor.RetryGiveupException
     {
@@ -168,6 +182,13 @@ public class GcpUtil
             }
             throw e;
         }
+    }
+
+    static Optional<String> getDatasetLocation(Bigquery bq, String projectId, String datasetId)
+        throws IOException
+    {
+            Dataset dataset = bq.datasets().get(projectId, datasetId).execute();
+            return Optional.fromNullable(dataset.getLocation());
     }
 
     static List<TableList.Tables> listTables(Bigquery bq, String projectId, String datasetId)

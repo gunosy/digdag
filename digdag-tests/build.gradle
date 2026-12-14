@@ -9,7 +9,7 @@ dependencies {
     testCompile 'com.squareup.okhttp3:okhttp:3.12.0'
     testCompile 'com.squareup.okhttp3:okhttp-tls:3.12.0'
     testCompile 'com.squareup.okhttp3:mockwebserver:3.12.0'
-    testCompile('xyz.rogfam:littleproxy:2.0.0-beta-4') {
+    testCompile('xyz.rogfam:littleproxy:2.0.3') {
         // littleproxy depends on guava:20 and it conflicts with digdag-client
         exclude group: 'com.google.guava', module: 'guava'
         // littleproxy depends on slf4j-api:1.7.24 and it conflicts with others
@@ -36,11 +36,13 @@ test {
         }
     }
 
-  if (project.hasProperty("testFilter")) {
-    List<String> props = project.getProperties().get("testFilter").split("\\s+")
-    props.each {
-      String converted = it.replace("digdag-tests/src/test/java/acceptance/td/", "**/").replace(".java", ".class")
-      include(converted)
+    if (project.hasProperty("testFilter")) {
+        List<String> props = project.getProperties().get("testFilter").split("\\s+")
+        println("testFilter: " + props)
+        props.each {
+            String converted = it.replace("digdag-tests/src/test/java/", "").replace(".java", "*.class")
+            println("target: " + converted)
+            include(converted)
+        }
     }
-  }
 }

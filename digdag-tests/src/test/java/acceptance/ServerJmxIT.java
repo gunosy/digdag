@@ -1,10 +1,10 @@
 package acceptance;
 
-import com.google.common.base.Throwables;
-
+import io.digdag.commons.ThrowablesUtil;
 import org.junit.Rule;
 import org.junit.Test;
 import io.digdag.core.database.DataSourceProvider;
+import utils.CommandStatus;
 import utils.TemporaryDigdagServer;
 
 import java.io.IOException;
@@ -13,7 +13,6 @@ import java.time.Duration;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import java.sql.Connection;
 import java.sql.Statement;
 
 import javax.management.remote.JMXServiceURL;
@@ -24,11 +23,12 @@ import javax.management.ObjectName;
 
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.instanceOf;
-import static org.junit.Assert.assertThat;
+import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeThat;
 
 import static utils.TestUtils.expect;
+import static utils.TestUtils.main;
 
 public class ServerJmxIT
 {
@@ -39,6 +39,7 @@ public class ServerJmxIT
             .inProcess(false)
             .configuration(
                     "server.jmx.port=0",
+                    "metrics.enable=jmx",
                     "database.leakDetectionThreshold=60000",
                     "database.maximumPoolSize=3")
             .build();
@@ -55,7 +56,7 @@ public class ServerJmxIT
             return JMXConnectorFactory.connect(url, null);
         }
         catch (MalformedURLException ex) {
-            throw Throwables.propagate(ex);
+            throw ThrowablesUtil.propagate(ex);
         }
     }
 
@@ -78,6 +79,7 @@ public class ServerJmxIT
     public void verifyHikariCP()
             throws Exception
     {
+        //This test requires remote database
         assumeThat(server.isRemoteDatabase(), is(true));
         try (JMXConnector con = connectJmx(server)) {
             MBeanServerConnection beans = con.getMBeanServerConnection();
@@ -91,9 +93,39 @@ public class ServerJmxIT
     }
 
     @Test
+    public void verifyDigdagMetrics()
+            throws Exception
+    {
+        //To get specific metrics, we need to use it.
+        CommandStatus status = main("projects",
+                "-e", server.endpoint());
+        try (JMXConnector con = connectJmx(server)) {
+            MBeanServerConnection beans = con.getMBeanServerConnection();
+
+            //Category AGENT
+            Object numMaxAcquire = beans.getAttribute(ObjectName.getInstance("io.digdag.agent", "name", "agent_mtag_NumMaxAcquire"), "Count");
+            assertTrue((long)numMaxAcquire >= 0);
+
+            //Category API
+            Object getProjectsByName = beans.getAttribute(ObjectName.getInstance("io.digdag.api", "name", "api_getProjects"), "Count");
+            assertTrue((long)getProjectsByName >= 0);
+
+            //Category DB
+            Object findTasksByState = beans.getAttribute(ObjectName.getInstance("io.digdag.db", "name", "db_dssm_findRootTasksByStates"), "Count");
+            assertTrue((long)findTasksByState >= 0);
+
+            //Category EXECUTOR
+            Object executor_LoopCount = beans.getAttribute(ObjectName.getInstance("io.digdag.executor", "name", "executor_loopCount"), "Count");
+            assertTrue((long)executor_LoopCount >= 0);
+        }
+    }
+
+
+    @Test
     public void verifyUncaughtErrorCount()
             throws Exception
     {
+        //This test requires remote database
         assumeThat(server.isRemoteDatabase(), is(true));
 
         try (JMXConnector con = connectJmx(server)) {

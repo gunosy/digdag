@@ -3,7 +3,10 @@ package io.digdag.core.database;
 import java.util.*;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.stream.Collectors;
 
+import io.digdag.core.acroute.DefaultAccountRoutingFactory;
+import io.digdag.spi.AccountRouting;
 import org.hamcrest.Matchers;
 import org.junit.*;
 import com.google.common.base.Optional;
@@ -15,13 +18,14 @@ import io.digdag.core.workflow.*;
 import io.digdag.spi.ScheduleTime;
 import io.digdag.spi.TaskReport;
 import io.digdag.client.config.Config;
-import io.digdag.client.config.ConfigFactory;
+import org.skife.jdbi.v2.Handle;
+
 import static io.digdag.core.database.DatabaseTestingUtils.*;
 import static io.digdag.client.config.ConfigUtils.newConfig;
-import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.is;
-import static org.junit.Assert.*;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.MatcherAssert.assertThat;
 
 public class DatabaseSessionStoreManagerTest
 {
@@ -46,6 +50,10 @@ public class DatabaseSessionStoreManagerTest
     private StoredWorkflowDefinition otherProjWf2;
     private StoredSessionAttemptWithSession otherProjAttempt1;
     private StoredSessionWithLastAttempt otherProjSession1;
+
+    private AccountRouting accountRoutingDisabled; // Disabled
+    private AccountRouting accountRoutingInclude0; // account_routing.include = 0;
+    private AccountRouting accountRoutingExclude0; // account_routing.exclude = 0;
 
     @Before
     public void setUp()
@@ -108,6 +116,19 @@ public class DatabaseSessionStoreManagerTest
             otherProjAttempt1 = exec.submitWorkflow(0, otherProjAr1, otherSrcWf1);
             otherProjSession1 = store.getSessionById(otherProjAttempt1.getSessionId());
         });
+        setUpAccountRouting();
+    }
+
+    private void setUpAccountRouting()
+    {
+        Config cf1 = newConfig();
+        this.accountRoutingDisabled = DefaultAccountRoutingFactory.fromConfig(cf1, Optional.of(AccountRouting.ModuleType.EXECUTOR.toString()));
+        cf1.set("executor.account_routing.enabled", "true")
+                .set("executor.account_routing.include", "0");
+        this.accountRoutingInclude0 = DefaultAccountRoutingFactory.fromConfig(cf1, Optional.of(AccountRouting.ModuleType.EXECUTOR.toString()));
+        cf1.remove("executor.account_routing.include")
+                .set("executor.account_routing.exclude", "0");
+        this.accountRoutingExclude0 = DefaultAccountRoutingFactory.fromConfig(cf1, Optional.of(AccountRouting.ModuleType.EXECUTOR.toString()));
     }
 
     @After
@@ -259,10 +280,10 @@ public class DatabaseSessionStoreManagerTest
             StoredSessionWithLastAttempt session1 = store.getSessionById(attempt1.getSessionId());
 
             assertSessionAndLastAttemptEquals(session1, attempt1);
-            assertThat(ImmutableList.of(session1, otherProjSession1), is(store.getSessions(100, Optional.absent())));
-            assertThat(ImmutableList.of(session1), is(store.getSessionsOfProject(proj.getId(), 100, Optional.absent())));
-            assertThat(ImmutableList.of(session1), is(store.getSessionsOfWorkflowByName(proj.getId(), wf1.getName(), 100, Optional.absent())));
-            assertEmpty(store.getSessionsOfWorkflowByName(proj.getId(), wf2.getName(), 100, Optional.absent()));
+            assertThat(ImmutableList.of(session1, otherProjSession1), is(store.getSessions(100, Optional.absent(), () -> "true")));
+            assertThat(ImmutableList.of(session1), is(store.getSessionsOfProject(proj.getId(), 100, Optional.absent(), () -> "true")));
+            assertThat(ImmutableList.of(session1), is(store.getSessionsOfWorkflowByName(proj.getId(), wf1.getName(), 100, Optional.absent(), () -> "true")));
+            assertEmpty(store.getSessionsOfWorkflowByName(proj.getId(), wf2.getName(), 100, Optional.absent(), () -> "true"));
             assertThat(store.getActiveAttemptsOfWorkflow(proj.getId(), wf1.getName(), 100, Optional.absent()), containsInAnyOrder(attempt1));
             assertThat(store.getActiveAttemptsOfWorkflow(proj.getId(), wf2.getName(), 100, Optional.absent()), is(Matchers.empty()));
 
@@ -276,10 +297,10 @@ public class DatabaseSessionStoreManagerTest
             StoredSessionWithLastAttempt session2 = store.getSessionById(attempt2.getSessionId());
 
             assertSessionAndLastAttemptEquals(session2, attempt2);
-            assertThat(ImmutableList.of(session2, session1, otherProjSession1), is(store.getSessions(100, Optional.absent())));
-            assertThat(ImmutableList.of(session2, session1), is(store.getSessionsOfProject(proj.getId(), 100, Optional.absent())));
-            assertThat(ImmutableList.of(session2, session1), is(store.getSessionsOfWorkflowByName(proj.getId(), wf1.getName(), 100, Optional.absent())));
-            assertEmpty(store.getSessionsOfWorkflowByName(proj.getId(), wf2.getName(), 100, Optional.absent()));
+            assertThat(ImmutableList.of(session2, session1, otherProjSession1), is(store.getSessions(100, Optional.absent(), () -> "true")));
+            assertThat(ImmutableList.of(session2, session1), is(store.getSessionsOfProject(proj.getId(), 100, Optional.absent(), () -> "true")));
+            assertThat(ImmutableList.of(session2, session1), is(store.getSessionsOfWorkflowByName(proj.getId(), wf1.getName(), 100, Optional.absent(), () -> "true")));
+            assertEmpty(store.getSessionsOfWorkflowByName(proj.getId(), wf2.getName(), 100, Optional.absent(), () -> "true"));
             assertThat(store.getActiveAttemptsOfWorkflow(proj.getId(), wf1.getName(), 100, Optional.absent()), containsInAnyOrder(attempt1, attempt2));
             assertThat(store.getActiveAttemptsOfWorkflow(proj.getId(), wf2.getName(), 100, Optional.absent()), is(Matchers.empty()));
 
@@ -298,10 +319,10 @@ public class DatabaseSessionStoreManagerTest
 
             assertSessionAndLastAttemptEquals(session2AfterRetry, attempt3);
             assertThat(session2AfterRetry.getLastAttempt().getRetryAttemptName(), is(Optional.of(retryAttemptName)));
-            assertThat(ImmutableList.of(session2AfterRetry, session1, otherProjSession1), is(store.getSessions(100, Optional.absent())));
-            assertThat(ImmutableList.of(session2AfterRetry, session1), is(store.getSessionsOfProject(proj.getId(), 100, Optional.absent())));
-            assertThat(ImmutableList.of(session2AfterRetry, session1), is(store.getSessionsOfWorkflowByName(proj.getId(), wf1.getName(), 100, Optional.absent())));
-            assertEmpty(store.getSessionsOfWorkflowByName(proj.getId(), wf2.getName(), 100, Optional.absent()));
+            assertThat(ImmutableList.of(session2AfterRetry, session1, otherProjSession1), is(store.getSessions(100, Optional.absent(), () -> "true")));
+            assertThat(ImmutableList.of(session2AfterRetry, session1), is(store.getSessionsOfProject(proj.getId(), 100, Optional.absent(), () -> "true")));
+            assertThat(ImmutableList.of(session2AfterRetry, session1), is(store.getSessionsOfWorkflowByName(proj.getId(), wf1.getName(), 100, Optional.absent(), () -> "true")));
+            assertEmpty(store.getSessionsOfWorkflowByName(proj.getId(), wf2.getName(), 100, Optional.absent(), () -> "true"));
             assertThat(store.getActiveAttemptsOfWorkflow(proj.getId(), wf1.getName(), 100, Optional.absent()), containsInAnyOrder(attempt1, attempt3));
             assertThat(store.getActiveAttemptsOfWorkflow(proj.getId(), wf2.getName(), 100, Optional.absent()), is(Matchers.empty()));
 
@@ -319,77 +340,77 @@ public class DatabaseSessionStoreManagerTest
             // public sessions listings
             //
             assertThat(ImmutableList.of(session2AfterRetry, session1, otherProjSession1),
-                    is(store.getSessions(100, Optional.absent())));
+                    is(store.getSessions(100, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(session2AfterRetry, session1),
-                    is(store.getSessions(2, Optional.absent())));
+                    is(store.getSessions(2, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(session2AfterRetry),
-                    is(store.getSessions(1, Optional.absent())));
+                    is(store.getSessions(1, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(session1, otherProjSession1),
-                    is(store.getSessions(100, Optional.of(session2AfterRetry.getId()))));
+                    is(store.getSessions(100, Optional.of(session2AfterRetry.getId()), () -> "true")));
             assertThat(ImmutableList.of(otherProjSession1),
-                    is(store.getSessions(100, Optional.of(session1.getId()))));
-            assertEmpty(store.getSessions(100, Optional.of(otherProjSession1.getId())));
-            assertEmpty(anotherSite.getSessions(100, Optional.absent()));
+                    is(store.getSessions(100, Optional.of(session1.getId()), () -> "true")));
+            assertEmpty(store.getSessions(100, Optional.of(otherProjSession1.getId()), () -> "true"));
+            assertEmpty(anotherSite.getSessions(100, Optional.absent(), () -> "true"));
 
             ////
             // public attempt listings
             //
             assertThat(ImmutableList.of(attempt3, attempt1, otherProjAttempt1),
-                    is(store.getAttempts(false, 100, Optional.absent())));
+                    is(store.getAttempts(false, 100, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(attempt3, attempt1),
-                    is(store.getAttempts(false, 2, Optional.absent())));
+                    is(store.getAttempts(false, 2, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(attempt3),
-                    is(store.getAttempts(false, 1, Optional.absent())));
+                    is(store.getAttempts(false, 1, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(attempt1, otherProjAttempt1),
-                    is(store.getAttempts(false, 100, Optional.of(attempt3.getId()))));
-            assertEmpty(anotherSite.getAttempts(false, 100, Optional.absent()));
+                    is(store.getAttempts(false, 100, Optional.of(attempt3.getId()), () -> "true")));
+            assertEmpty(anotherSite.getAttempts(false, 100, Optional.absent(), () -> "true"));
 
             assertThat(ImmutableList.of(attempt3, attempt2, attempt1, otherProjAttempt1),
-                    is(store.getAttempts(true, 100, Optional.absent())));
+                    is(store.getAttempts(true, 100, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(attempt3, attempt2),
-                    is(store.getAttempts(true, 2, Optional.absent())));
+                    is(store.getAttempts(true, 2, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(attempt3),
-                    is(store.getAttempts(true, 1, Optional.absent())));
+                    is(store.getAttempts(true, 1, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(attempt2, attempt1, otherProjAttempt1),
-                    is(store.getAttempts(true, 100, Optional.of(attempt3.getId()))));
-            assertEmpty(anotherSite.getAttempts(true, 100, Optional.absent()));
+                    is(store.getAttempts(true, 100, Optional.of(attempt3.getId()), () -> "true")));
+            assertEmpty(anotherSite.getAttempts(true, 100, Optional.absent(), () -> "true"));
 
             assertThat(ImmutableList.of(attempt3, attempt1),
-                    is(store.getAttemptsOfProject(false, proj.getId(), 100, Optional.absent())));
+                    is(store.getAttemptsOfProject(false, proj.getId(), 100, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(attempt3),
-                    is(store.getAttemptsOfProject(false, proj.getId(), 1, Optional.absent())));
+                    is(store.getAttemptsOfProject(false, proj.getId(), 1, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(attempt1),
-                    is(store.getAttemptsOfProject(false, proj.getId(), 100, Optional.of(attempt3.getId()))));
-            assertEmpty(anotherSite.getAttemptsOfProject(false, proj.getId(), 100, Optional.absent()));
+                    is(store.getAttemptsOfProject(false, proj.getId(), 100, Optional.of(attempt3.getId()), () -> "true")));
+            assertEmpty(anotherSite.getAttemptsOfProject(false, proj.getId(), 100, Optional.absent(), () -> "true"));
             // TODO test with another project
 
             assertThat(ImmutableList.of(attempt3, attempt2, attempt1),
-                    is(store.getAttemptsOfProject(true, proj.getId(), 100, Optional.absent())));
+                    is(store.getAttemptsOfProject(true, proj.getId(), 100, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(attempt3, attempt2),
-                    is(store.getAttemptsOfProject(true, proj.getId(), 2, Optional.absent())));
+                    is(store.getAttemptsOfProject(true, proj.getId(), 2, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(attempt2, attempt1),
-                    is(store.getAttemptsOfProject(true, proj.getId(), 100, Optional.of(attempt3.getId()))));
-            assertEmpty(anotherSite.getAttemptsOfProject(true, proj.getId(), 100, Optional.absent()));
+                    is(store.getAttemptsOfProject(true, proj.getId(), 100, Optional.of(attempt3.getId()), () -> "true")));
+            assertEmpty(anotherSite.getAttemptsOfProject(true, proj.getId(), 100, Optional.absent(), () -> "true"));
             // TODO test with another project
 
             assertThat(ImmutableList.of(attempt3, attempt1),
-                    is(store.getAttemptsOfWorkflow(false, proj.getId(), wf1.getName(), 100, Optional.absent())));
+                    is(store.getAttemptsOfWorkflow(false, proj.getId(), wf1.getName(), 100, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(attempt3),
-                    is(store.getAttemptsOfWorkflow(false, proj.getId(), wf1.getName(), 1, Optional.absent())));
+                    is(store.getAttemptsOfWorkflow(false, proj.getId(), wf1.getName(), 1, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(attempt1),
-                    is(store.getAttemptsOfWorkflow(false, proj.getId(), wf1.getName(), 100, Optional.of(attempt3.getId()))));
-            assertEmpty(anotherSite.getAttemptsOfWorkflow(false, proj.getId(), wf1.getName(), 100, Optional.absent()));
-            assertEmpty(store.getAttemptsOfWorkflow(false, proj.getId(), wf2.getName(), 100, Optional.absent()));
+                    is(store.getAttemptsOfWorkflow(false, proj.getId(), wf1.getName(), 100, Optional.of(attempt3.getId()), () -> "true")));
+            assertEmpty(anotherSite.getAttemptsOfWorkflow(false, proj.getId(), wf1.getName(), 100, Optional.absent(), () -> "true"));
+            assertEmpty(store.getAttemptsOfWorkflow(false, proj.getId(), wf2.getName(), 100, Optional.absent(), () -> "true"));
             // TODO test with another workflow
 
             assertThat(ImmutableList.of(attempt3, attempt2, attempt1),
-                    is(store.getAttemptsOfWorkflow(true, proj.getId(), wf1.getName(), 100, Optional.absent())));
+                    is(store.getAttemptsOfWorkflow(true, proj.getId(), wf1.getName(), 100, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(attempt3, attempt2),
-                    is(store.getAttemptsOfWorkflow(true, proj.getId(), wf1.getName(), 2, Optional.absent())));
+                    is(store.getAttemptsOfWorkflow(true, proj.getId(), wf1.getName(), 2, Optional.absent(), () -> "true")));
             assertThat(ImmutableList.of(attempt2, attempt1),
-                    is(store.getAttemptsOfWorkflow(true, proj.getId(), wf1.getName(), 100, Optional.of(attempt3.getId()))));
-            assertEmpty(anotherSite.getAttemptsOfWorkflow(true, proj.getId(), wf1.getName(), 100, Optional.absent()));
-            assertEmpty(store.getAttemptsOfWorkflow(true, proj.getId(), wf2.getName(), 100, Optional.absent()));
+                    is(store.getAttemptsOfWorkflow(true, proj.getId(), wf1.getName(), 100, Optional.of(attempt3.getId()), () -> "true")));
+            assertEmpty(anotherSite.getAttemptsOfWorkflow(true, proj.getId(), wf1.getName(), 100, Optional.absent(), () -> "true"));
+            assertEmpty(store.getAttemptsOfWorkflow(true, proj.getId(), wf2.getName(), 100, Optional.absent(), () -> "true"));
             // TODO test with another workflow
 
             StoredSessionAttempt rawAttempt1 = StoredSessionAttempt.copyOf(attempt1);
@@ -530,5 +551,100 @@ public class DatabaseSessionStoreManagerTest
                     .resumingTaskId(Optional.absent())  // d0c5f950 added ArchivedTask.getResumingTaskId
                     .build()
                     ));
+    }
+
+    @Test
+    public void testAccountRouting_findAllReadyTaskIds()
+        throws Exception
+    {
+        exec.propagateBlockedChildrenToReady(); // Move state of tasks to ready.
+        factory.begin(() -> {
+            List<Long> ids;
+            ids = manager.findAllReadyTaskIds(1, true, this.accountRoutingDisabled);
+            assertThat(ids.size(), greaterThan(0) );
+            ids = manager.findAllReadyTaskIds(1, true, this.accountRoutingInclude0);
+            assertThat(ids.size(), greaterThan(0) );
+            ids = manager.findAllReadyTaskIds(1, true, this.accountRoutingExclude0);
+            assertThat(ids.size(), is(0) );
+        });
+    }
+
+    @Test
+    public void testAccountRouting_findTasksByState()
+            throws Exception
+    {
+        factory.begin(() -> {
+            List<Long> ids;
+            ids = manager.findTasksByState(TaskStateCode.PLANNED, 0L, this.accountRoutingDisabled);
+            assertThat(ids.size(), greaterThan(0) );
+            ids = manager.findTasksByState(TaskStateCode.PLANNED, 0L, this.accountRoutingInclude0);
+            assertThat(ids.size(), greaterThan(0) );
+            ids = manager.findTasksByState(TaskStateCode.PLANNED, 0L, this.accountRoutingExclude0);
+            assertThat(ids.size(), is(0) );
+        });
+    }
+
+    @Test
+    public void testAccountRouting_findRootTasksByStates()
+            throws Exception
+    {
+        factory.begin(() -> {
+            List<TaskAttemptSummary> tasks;
+            tasks = manager.findRootTasksByStates(TaskStateCode.notDoneStates(), 0L, this.accountRoutingDisabled);
+            assertThat(tasks.size(), greaterThan(0) );
+            tasks = manager.findRootTasksByStates(TaskStateCode.notDoneStates(), 0L, this.accountRoutingInclude0);
+            assertThat(tasks.size(), greaterThan(0) );
+            tasks = manager.findRootTasksByStates(TaskStateCode.notDoneStates(), 0L, this.accountRoutingExclude0);
+            assertThat(tasks.size(), is(0) );
+        });
+
+    }
+
+    @Test
+    public void testAccountRouting_findDirectParentsOfBlockedTasks()
+            throws Exception
+    {
+        factory.begin(() -> {
+            List<Long> ids;
+            ids = manager.findDirectParentsOfBlockedTasks(0L, this.accountRoutingDisabled);
+            assertThat(ids.size(), greaterThan(0) );
+            ids = manager.findDirectParentsOfBlockedTasks(0L, this.accountRoutingInclude0);
+            assertThat(ids.size(), greaterThan(0) );
+            ids = manager.findDirectParentsOfBlockedTasks(0L, this.accountRoutingExclude0);
+            assertThat(ids.size(), is(0) );
+        });
+    }
+
+    @Test
+    public void testAccountRouting_trySetRetryWaitingToReady()
+            throws Exception
+    {
+        testAccountRouting_trySetRetryWaitingToReady(this.accountRoutingDisabled, 1);
+        testAccountRouting_trySetRetryWaitingToReady(this.accountRoutingInclude0, 1);
+        testAccountRouting_trySetRetryWaitingToReady(this.accountRoutingExclude0, 0);
+    }
+
+    private void testAccountRouting_trySetRetryWaitingToReady(AccountRouting accountRouting, int expected)
+            throws Exception
+    {
+        DatabaseSessionStoreManager dssm = (DatabaseSessionStoreManager) manager;
+        final ConfigMapper cfm = dssm.configMapper;
+        factory.begin(() -> {
+            Handle handle = factory.get().getHandle(cfm);
+
+            // Get target task ID.
+            List<Map<String, Object>> tasks = handle.createQuery("select * from tasks where task_type = 0 order by id limit 1").list();
+            List<Long> taskIds = tasks.stream().map( (r) -> Long.parseLong(r.get("id").toString())).collect(Collectors.toList());
+            assertThat(taskIds.size(), is(1));
+
+            // Set task state to retry waiting
+            dssm.createTaskControlStore(handle).setRetryWaitingState(taskIds.get(0), TaskStateCode.BLOCKED, TaskStateCode.RETRY_WAITING, -10, createConfig(), Optional.absent());
+
+            // Test target method
+            int updated = dssm.trySetRetryWaitingToReady(accountRouting);
+            assertThat(updated, is(expected));
+
+            handle.rollback(); // Rollback for next test.
+        });
     }
 }

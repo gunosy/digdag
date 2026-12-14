@@ -47,9 +47,10 @@ public class TdWaitOperatorFactory
     private final DurationInterval pollInterval;
     private final DurationInterval retryInterval;
     private final SystemDefaultConfig systemDefaultConfig;
+    private final BaseTDClientFactory clientFactory;
 
     @Inject
-    public TdWaitOperatorFactory(TemplateEngine templateEngine, Config systemConfig, @Environment Map<String, String> env)
+    public TdWaitOperatorFactory(TemplateEngine templateEngine, Config systemConfig, @Environment Map<String, String> env, BaseTDClientFactory clientFactory)
     {
         super("td.wait", systemConfig);
         this.templateEngine = templateEngine;
@@ -57,6 +58,7 @@ public class TdWaitOperatorFactory
         this.pollInterval = TDOperator.pollInterval(systemConfig);
         this.retryInterval = TDOperator.retryInterval(systemConfig);
         this.systemDefaultConfig = TDOperator.systemDefaultConfig(systemConfig);
+        this.clientFactory = clientFactory;
     }
 
     public String getType()
@@ -79,6 +81,7 @@ public class TdWaitOperatorFactory
         private final int queryPollInterval;
         private final String engine;
         private final Optional<String> engineVersion;
+        private final Optional<String> hiveEngineVersion;
         private final Optional<String> poolName;
         private final int priority;
         private final int jobRetry;
@@ -101,12 +104,13 @@ public class TdWaitOperatorFactory
             this.jobRetry = params.get("job_retry", int.class, 0);
             this.state = TaskState.of(request);
             this.engineVersion = params.getOptional("engine_version", String.class);
+            this.hiveEngineVersion = params.getOptional("hive_engine_version", String.class);
         }
 
         @Override
         public TaskResult runTask()
         {
-            try (TDOperator op = TDOperator.fromConfig(systemDefaultConfig, env, params, context.getSecrets().getSecrets("td"))) {
+            try (TDOperator op = TDOperator.fromConfig(clientFactory, systemDefaultConfig, env, params, context.getSecrets().getSecrets("td"))) {
                 TDJobOperator job = op.runJob(state, POLL_JOB, pollInterval, retryInterval, this::startJob);
 
                 // Fetch the job output to see if the query condition has been fulfilled
@@ -121,6 +125,8 @@ public class TdWaitOperatorFactory
                     throw state.pollingTaskExecutionException(queryPollInterval);
                 }
 
+                logger.info("Finished. Last job id={}", job.getJobId());
+
                 // The query condition was fulfilled, we're done.
                 return TaskResult.empty(request);
             }
@@ -132,6 +138,12 @@ public class TdWaitOperatorFactory
         @VisibleForTesting
         String startJob(TDOperator op, String domainKey)
         {
+            Optional<String> ev = engineVersion;
+
+            if (engine.equals("hive") && hiveEngineVersion.isPresent()) {
+                ev = hiveEngineVersion;
+            }
+
             TDJobRequest req = new TDJobRequestBuilder()
                     .setType(engine)
                     .setDatabase(op.getDatabase())
@@ -141,11 +153,17 @@ public class TdWaitOperatorFactory
                     .setScheduledTime(request.getSessionTime().getEpochSecond())
                     .setPoolName(poolName.orNull())
                     .setDomainKey(domainKey)
-                    .setEngineVersion(engineVersion.transform(e -> TDJob.EngineVersion.fromString(e)).orNull())
+                    .setEngineVersion(ev.transform(e -> TDJob.EngineVersion.fromString(e)).orNull())
                     .createTDJobRequest();
 
             String jobId = op.submitNewJobWithRetry(req);
-            logger.info("Started {} job id={}:\n{}", engine, jobId, query);
+            if (request.getLastStateParams().getOptional("__last_job_id", String.class).isPresent()) {
+                logger.debug("Started {} job id={}:\n{}", engine, jobId, query);
+            }
+            else {
+                logger.info("Started {} job id={}:\n{}", engine, jobId, query);
+            }
+            state.params().set("__last_job_id", jobId);
 
             return jobId;
         }

@@ -7,24 +7,39 @@ import com.amazonaws.services.s3.model.ListObjectsRequest;
 import com.amazonaws.services.s3.model.ObjectListing;
 import com.amazonaws.services.s3.model.ObjectMetadata;
 import com.amazonaws.services.s3.model.S3ObjectSummary;
+import com.beust.jcommander.JCommander;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.InjectableValues;
+import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.guava.GuavaModule;
 import com.google.common.base.Function;
 import com.google.common.base.Optional;
-import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.ByteStreams;
 import com.google.common.io.Resources;
+import com.google.inject.Injector;
+import com.treasuredata.client.TDApiRequest;
+import com.treasuredata.client.TDClient;
+import com.treasuredata.client.TDClientConfig;
+import com.treasuredata.client.TDHttpClient;
 import io.digdag.cli.Main;
+import io.digdag.cli.Run;
 import io.digdag.cli.YamlMapper;
 import io.digdag.client.DigdagClient;
+import io.digdag.client.Version;
 import io.digdag.client.api.Id;
 import io.digdag.client.api.JacksonTimeModule;
 import io.digdag.client.api.RestLogFileHandle;
+import io.digdag.client.config.Config;
 import io.digdag.client.config.ConfigFactory;
+import io.digdag.commons.ThrowablesUtil;
+import io.digdag.core.DigdagEmbed;
+import io.digdag.spi.SecretProvider;
+import io.digdag.standards.operator.td.BaseTDClientFactory;
+import io.digdag.standards.operator.td.TDClientFactory;
+import io.digdag.standards.operator.td.TDOperator;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
@@ -34,6 +49,9 @@ import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.tls.HandshakeCertificates;
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
+import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream;
 import org.apache.commons.io.FileUtils;
 import org.hamcrest.BaseMatcher;
 import org.hamcrest.Description;
@@ -83,6 +101,7 @@ import java.util.function.BiFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import java.util.zip.GZIPInputStream;
 
 import static com.google.common.primitives.Bytes.concat;
@@ -96,7 +115,7 @@ import static java.util.Arrays.asList;
 import static okhttp3.tls.internal.TlsUtil.localhost;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.Matchers.is;
-import static org.junit.Assert.assertThat;
+import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.fail;
 
 public class TestUtils
@@ -118,6 +137,8 @@ public class TestUtils
     public static final Pattern ATTEMPT_ID_PATTERN = Pattern.compile("\\s*attempt id:\\s*(\\d+)\\s*");
 
     public static final Pattern PROJECT_ID_PATTERN = Pattern.compile("\\s*id:\\s*(\\d+)\\s*");
+
+    public static final Pattern STATE_PARAMS_PATTERN = Pattern.compile("\\s*state params:\\s*(.*)\\s*");
 
     public static CommandStatus main(String... args)
     {
@@ -169,18 +190,197 @@ public class TestUtils
 
     public static int main(Map<String, String> env, LocalVersion localVersion, Collection<String> args, OutputStream out, OutputStream err, InputStream in)
     {
+        return main(env, localVersion, args, out, err, in, null);
+    }
+
+    public static int main(
+            Map<String, String> env,
+            LocalVersion localVersion,
+            Collection<String> args,
+            OutputStream out,
+            OutputStream err,
+            InputStream in,
+            RecordableWorkflow.CustomMain.CommandAdder commandAdder)
+    {
         try (
                 PrintStream outp = new PrintStream(out, true, "UTF-8");
                 PrintStream errp = new PrintStream(err, true, "UTF-8");
         ) {
-            Main main = new Main(localVersion.getVersion(), env, outp, errp, in);
+            Main main;
+            if (commandAdder != null) {
+                main = new RecordableWorkflow.CustomMain(localVersion.getVersion(), env, outp, errp, in, commandAdder);
+            }
+            else {
+                main = new Main(localVersion.getVersion(), env, outp, errp, in);
+            }
             System.setProperty("io.digdag.cli.versionCheckMode", localVersion.isBatchModeCheck() ? "batch" : "interactive");
             return main.cli(args.stream().toArray(String[]::new));
         }
         catch (RuntimeException | UnsupportedEncodingException e) {
             e.printStackTrace();
             Assert.fail();
-            throw Throwables.propagate(e);
+            throw ThrowablesUtil.propagate(e);
+        }
+    }
+
+    public static class RecordableWorkflow
+    {
+        public static class ApiCallRecord
+        {
+            public final TDApiRequest request;
+            public final Optional<String> apikeyCache;
+
+            public ApiCallRecord(TDApiRequest request, Optional<String> apikeyCache)
+            {
+                this.request = request;
+                this.apikeyCache = apikeyCache;
+            }
+        }
+
+        public static class TDHttpClientRecorder
+        {
+            private final List<ApiCallRecord> apiCallRecords = new ArrayList<>();
+
+            public void record(ApiCallRecord apiCallRecord)
+            {
+                apiCallRecords.add(apiCallRecord);
+            }
+
+            public List<ApiCallRecord> apiCallRecords()
+            {
+                return apiCallRecords;
+            }
+        }
+
+        static class RecordableTDHttpClient
+                extends TDHttpClient
+        {
+            private final TDHttpClientRecorder recorder;
+
+            public RecordableTDHttpClient(TDClientConfig config, TDHttpClientRecorder recorder)
+            {
+                super(config);
+                this.recorder = recorder;
+            }
+
+            @Override
+            public <Result> Result call(TDApiRequest apiRequest, Optional<String> apiKeyCache, final JavaType resultType)
+            {
+                recorder.record(new ApiCallRecord(apiRequest, apiKeyCache.or(config.apiKey)));
+                return super.call(apiRequest, apiKeyCache, resultType);
+            }
+        }
+
+        static class RecordableTDClient
+                extends TDClient
+        {
+            public RecordableTDClient(TDClientConfig config, TDHttpClientRecorder recorder)
+            {
+                super(config, new RecordableTDHttpClient(config, recorder), Optional.absent());
+            }
+        }
+
+        static class RecordableTDClientFactory
+                extends TDClientFactory
+        {
+            private final TDHttpClientRecorder recorder;
+
+            public RecordableTDClientFactory(TDHttpClientRecorder recorder)
+            {
+                this.recorder = recorder;
+            }
+
+            @Override
+            public TDClient createClient(
+                    TDOperator.SystemDefaultConfig systemDefaultConfig,
+                    Map<String, String> env,
+                    Config params,
+                    SecretProvider secrets)
+            {
+                TDClientConfig clientConfig = clientBuilderFromConfig(systemDefaultConfig, env, params, secrets).buildConfig();
+                return new RecordableTDClient(clientConfig, recorder);
+            }
+        }
+
+        static class RecordableRun
+                extends Run
+        {
+            private TDHttpClientRecorder recorder;
+
+            public void setRecorder(TDHttpClientRecorder recorder)
+            {
+                this.recorder = recorder;
+            }
+
+            @Override
+            protected DigdagEmbed.Bootstrap setupBootstrap(Properties systemProps)
+            {
+                return super.setupBootstrap(systemProps)
+                        .overrideModulesWith((binder) ->
+                                binder.bind(BaseTDClientFactory.class).toInstance(new RecordableTDClientFactory(recorder)));
+            }
+        }
+
+        static class CustomMain
+                extends Main
+        {
+            interface CommandAdder
+            {
+                void addCommand(JCommander jc, Injector injector);
+            }
+
+            private final CommandAdder commandAdder;
+
+            public CustomMain(
+                    Version version,
+                    Map<String, String> env,
+                    PrintStream out,
+                    PrintStream err,
+                    InputStream in,
+                    CommandAdder commandAdder)
+            {
+                super(version, env, out, err, in);
+                this.commandAdder = commandAdder;
+            }
+
+            @Override
+            protected void addCommands(JCommander jc, Injector injector)
+            {
+                super.addCommands(jc, injector);
+                commandAdder.addCommand(jc, injector);
+            }
+        }
+
+        public static class CommandStatusAndRecordedApiCalls
+        {
+            public final CommandStatus commandStatus;
+            public final List<ApiCallRecord> apiCallRecords;
+
+            public CommandStatusAndRecordedApiCalls(CommandStatus commandStatus, List<ApiCallRecord> apiCallRecords)
+            {
+                this.commandStatus = commandStatus;
+                this.apiCallRecords = apiCallRecords;
+            }
+        }
+
+        public static CommandStatusAndRecordedApiCalls mainWithRecordableRun(Map<String, String> env, Collection<String> args)
+        {
+            InputStream in = new ByteArrayInputStream(new byte[0]);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            ByteArrayOutputStream err = new ByteArrayOutputStream();
+
+            TDHttpClientRecorder recorder = new TDHttpClientRecorder();
+            CustomMain.CommandAdder commandAdder = (jc, injector) -> {
+                RecordableRun instance = injector.getInstance(RecordableRun.class);
+                instance.setRecorder(recorder);
+                jc.addCommand("recordable_run", instance);
+            };
+
+            int code = TestUtils.main(env, LocalVersion.of(), args, out, err, in, commandAdder);
+
+            return new CommandStatusAndRecordedApiCalls(
+                    CommandStatus.of(code, out.toByteArray(), err.toByteArray()),
+                    recorder.apiCallRecords());
         }
     }
 
@@ -246,7 +446,7 @@ public class TestUtils
             return socket.getLocalPort();
         }
         catch (IOException e) {
-            throw Throwables.propagate(e);
+            throw ThrowablesUtil.propagate(e);
         }
     }
 
@@ -269,6 +469,20 @@ public class TestUtils
         Matcher matcher = PROJECT_ID_PATTERN.matcher(pushStatus.outUtf8());
         assertThat(matcher.find(), is(true));
         return Id.of(matcher.group(1));
+    }
+
+    public static List<Config> getStateParams(CommandStatus pushStatus)
+            throws IOException
+    {
+        Matcher matcher = STATE_PARAMS_PATTERN.matcher(pushStatus.outUtf8());
+        List<Config> l = new ArrayList<>();
+        while(matcher.find()) {
+            l.add(
+                Config.deserializeFromJackson(objectMapper(),
+                        objectMapper().readTree(matcher.group(1)))
+            );
+        }
+        return l;
     }
 
     public static String getAttemptLogs(DigdagClient client, Id attemptId)
@@ -454,6 +668,11 @@ public class TestUtils
 
     public static Id pushProject(String endpoint, Path project, String projectName)
     {
+        return pushProject(endpoint, project, projectName, asList());
+    }
+
+    public static Id pushProject(String endpoint, Path project, String projectName, List<String> additionalArgs)
+    {
         List<String> command = new ArrayList<>();
         command.addAll(asList(
                 "push",
@@ -461,6 +680,7 @@ public class TestUtils
                 projectName,
                 "-c", "/dev/null",
                 "-e", endpoint));
+        command.addAll(additionalArgs);
         CommandStatus pushStatus = main(command);
         assertThat(pushStatus.errUtf8(), pushStatus.code(), is(0));
         Matcher matcher = PROJECT_ID_PATTERN.matcher(pushStatus.outUtf8());
@@ -492,6 +712,37 @@ public class TestUtils
             throws IOException
     {
         copyResource(resource, project.resolve(workflowName));
+    }
+
+    public static void archiveProject(Path archivePath, Path projectPath)
+            throws IOException
+    {
+        List<Path> listFiles;
+        try (Stream<Path> stream = Files.walk(projectPath, 10)) {
+            listFiles = stream
+                    .filter(file -> !Files.isDirectory(file))
+                    .collect(Collectors.toList());
+        }
+        try (TarArchiveOutputStream tar = new TarArchiveOutputStream(new GzipCompressorOutputStream(Files.newOutputStream(archivePath)))) {
+            tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX);
+
+            listFiles.forEach((path) -> {
+                try {
+                    if (Files.isReadable(path.toAbsolutePath())) {
+                        TarArchiveEntry e  = new TarArchiveEntry(path.toFile(), path.toFile().getName());
+                        tar.putArchiveEntry(e);
+                        try (InputStream in = Files.newInputStream(path)) {
+                            ByteStreams.copy(in, tar);
+                        }
+                        tar.closeArchiveEntry();
+                    }
+                }
+                catch (IOException ioe) {
+                    ioe.printStackTrace();
+                    throw new RuntimeException(ioe);
+                }
+            });
+        }
     }
 
     public static CommandStatus runWorkflow(TemporaryFolder folder, String resource, Map<String, String> params)
@@ -636,7 +887,7 @@ public class TestUtils
             return server;
         }
         catch (IOException e) {
-            throw Throwables.propagate(e);
+            throw ThrowablesUtil.propagate(e);
         }
     }
 

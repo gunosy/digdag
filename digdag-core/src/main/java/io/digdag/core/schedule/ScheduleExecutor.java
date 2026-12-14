@@ -2,7 +2,6 @@ package io.digdag.core.schedule;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Optional;
-import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.Inject;
@@ -10,6 +9,7 @@ import io.digdag.client.config.Config;
 import io.digdag.core.BackgroundExecutor;
 import io.digdag.core.ErrorReporter;
 import io.digdag.core.database.TransactionManager;
+import io.digdag.core.log.LogMarkers;
 import io.digdag.core.repository.ProjectStoreManager;
 import io.digdag.core.repository.ResourceConflictException;
 import io.digdag.core.repository.ResourceLimitExceededException;
@@ -17,25 +17,24 @@ import io.digdag.core.repository.ResourceNotFoundException;
 import io.digdag.core.repository.StoredWorkflowDefinitionWithProject;
 import io.digdag.core.repository.WorkflowDefinition;
 import io.digdag.core.workflow.AttemptBuilder;
-import io.digdag.core.workflow.AttemptLimitExceededException;
 import io.digdag.core.workflow.AttemptRequest;
 import io.digdag.core.workflow.SessionAttemptConflictException;
-import io.digdag.core.workflow.TaskLimitExceededException;
 import io.digdag.core.workflow.WorkflowExecutor;
 import io.digdag.core.session.DelayedAttemptControlStore;
 import io.digdag.core.session.Session;
 import io.digdag.core.session.AttemptStateFlags;
-import io.digdag.core.session.ImmutableStoredSessionAttempt;
-import io.digdag.core.session.Session;
 import io.digdag.core.session.SessionStore;
 import io.digdag.core.session.SessionStoreManager;
 import io.digdag.core.session.StoredDelayedSessionAttempt;
 import io.digdag.core.session.StoredSessionAttemptWithSession;
-import io.digdag.core.workflow.SessionAttemptConflictException;
+import io.digdag.spi.AccountRouting;
+import io.digdag.spi.AccountRoutingFactory;
 import io.digdag.spi.ScheduleTime;
 import io.digdag.spi.Scheduler;
 import io.digdag.core.session.ImmutableStoredSessionAttempt;
 import io.digdag.client.config.ConfigFactory;
+import io.digdag.spi.metrics.DigdagMetrics;
+import static io.digdag.spi.metrics.DigdagMetrics.Category;
 import io.digdag.util.DurationParam;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -45,6 +44,7 @@ import javax.annotation.PreDestroy;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Executors;
@@ -57,6 +57,7 @@ public class ScheduleExecutor
         implements BackgroundExecutor
 {
     private static final Logger logger = LoggerFactory.getLogger(ScheduleExecutor.class);
+    public static final List<String> BUILT_IN_SCHEDULE_PARAMS = Arrays.asList("skip_on_overtime", "skip_delayed_by", "start", "end");
 
     private final ProjectStoreManager rm;
     private final ScheduleStoreManager sm;
@@ -68,9 +69,15 @@ public class ScheduleExecutor
     private final ConfigFactory cf;
     private final ScheduleConfig scheduleConfig;
     private ScheduledExecutorService executor;
+    private final AccountRoutingFactory accountRoutingFactory;
+    private final AccountRouting accountRouting;
+
 
     @Inject(optional = true)
     private ErrorReporter errorReporter = ErrorReporter.empty();
+
+    @Inject
+    private DigdagMetrics metrics;
 
     @Inject
     public ScheduleExecutor(
@@ -82,7 +89,8 @@ public class ScheduleExecutor
             AttemptBuilder attemptBuilder,
             WorkflowExecutor workflowExecutor,
             ConfigFactory cf,
-            ScheduleConfig scheduleConfig)
+            ScheduleConfig scheduleConfig,
+            AccountRoutingFactory accountRoutingFactory)
     {
         this.rm = rm;
         this.sm = sm;
@@ -93,6 +101,9 @@ public class ScheduleExecutor
         this.workflowExecutor = workflowExecutor;
         this.cf = cf;
         this.scheduleConfig = scheduleConfig;
+        this.accountRoutingFactory = accountRoutingFactory;
+        this.accountRouting = this.accountRoutingFactory.newAccountRouting(AccountRouting.ModuleType.SCHEDULER);
+
     }
 
     @VisibleForTesting
@@ -152,8 +163,11 @@ public class ScheduleExecutor
                 ;  // repeat while some schedules ready
         }
         catch (Throwable t) {
-            logger.error("An uncaught exception is ignored. Scheduling will be retried.", t);
+            logger.error(
+                    LogMarkers.UNEXPECTED_SERVER_ERROR,
+                    "An uncaught exception is ignored. Scheduling will be retried.", t);
             errorReporter.reportUncaughtError(t);
+            metrics.increment(Category.DEFAULT, "uncaughtErrors");
         }
     }
 
@@ -163,7 +177,7 @@ public class ScheduleExecutor
         int count = tm.begin(() -> {
             // here uses limit=1 because selecting multiple rows with FOR UPDATE
             // has risk of too often deadlock.
-            return sm.lockReadySchedules(now, 1, (store, storedSchedule) -> {
+            return sm.lockReadySchedules(now, 1, accountRouting, (store, storedSchedule) -> {
                 runSchedule(new ScheduleControl(store, storedSchedule), now);
             });
         });
@@ -187,8 +201,11 @@ public class ScheduleExecutor
             });
         }
         catch (Throwable t) {
-            logger.error("An uncaught exception is ignored. Submitting delayed attempts will be retried.", t);
+            logger.error(
+                    LogMarkers.UNEXPECTED_SERVER_ERROR,
+                    "An uncaught exception is ignored. Submitting delayed attempts will be retried.", t);
             errorReporter.reportUncaughtError(t);
+            metrics.increment(Category.DEFAULT, "uncaughtErrors");
         }
     }
 
@@ -249,7 +266,9 @@ public class ScheduleExecutor
                     sched.getNextRunTime().plusSeconds(3600));
         }
         catch (RuntimeException ex) {
-            logger.error("Error during scheduling. Pending this schedule for 1 hour: {}", sched, ex);
+            logger.error(
+                    LogMarkers.UNEXPECTED_SERVER_ERROR,
+                    "Error during scheduling. Pending this schedule for 1 hour: {}", sched, ex);
             nextSchedule = ScheduleTime.of(
                     sched.getNextScheduleTime(),
                     ScheduleTime.alignedNow().plusSeconds(3600));

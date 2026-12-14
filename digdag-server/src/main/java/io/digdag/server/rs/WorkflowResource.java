@@ -1,51 +1,41 @@
 package io.digdag.server.rs;
 
+import java.util.Collections;
 import java.util.List;
-import java.util.Map;
-import java.util.stream.Collectors;
 import java.util.function.Supplier;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
-import java.io.File;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.FileOutputStream;
-import java.io.ByteArrayInputStream;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import javax.ws.rs.Consumes;
+
+import javax.ws.rs.DefaultValue;
 import javax.ws.rs.Produces;
 import javax.ws.rs.Path;
 import javax.ws.rs.PathParam;
 import javax.ws.rs.QueryParam;
-import javax.ws.rs.PUT;
-import javax.ws.rs.POST;
 import javax.ws.rs.GET;
+
 import com.google.inject.Inject;
-import com.google.common.base.Throwables;
-import com.google.common.collect.*;
-import com.google.common.io.ByteStreams;
 import com.google.common.base.Optional;
 import com.google.common.base.Preconditions;
-import io.digdag.client.config.Config;
-import io.digdag.client.config.ConfigFactory;
 import io.digdag.core.database.TransactionManager;
-import io.digdag.core.workflow.*;
 import io.digdag.core.repository.*;
 import io.digdag.core.schedule.*;
-import io.digdag.core.config.YamlConfigLoader;
-import io.digdag.spi.ScheduleTime;
+import io.digdag.metrics.DigdagTimed;
+import io.digdag.server.service.WorkflowService;
+import io.digdag.spi.AuthenticatedUser;
 import io.digdag.spi.Scheduler;
 import io.digdag.client.api.*;
+import io.digdag.spi.ac.AccessControlException;
+import io.digdag.spi.ac.AccessController;
+import io.digdag.spi.ac.SiteTarget;
+import io.digdag.spi.ac.WorkflowTarget;
+import io.digdag.spi.metrics.DigdagMetrics;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import io.swagger.annotations.ApiParam;
-import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream;
-import org.apache.commons.compress.archivers.ArchiveInputStream;
-import org.apache.commons.compress.archivers.ArchiveEntry;
-import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 @Api("Workflow")
 @Path("/")
@@ -61,24 +51,37 @@ public class WorkflowResource
     // GET  /api/workflow?project=<name>&name=<name>      # lookup a workflow of the latest revision of a project by name
     // GET  /api/workflow?project=<name>&revision=<name>&name=<name>  # lookup a workflow of a past revision of a project by name
 
+    private static Logger logger = LoggerFactory.getLogger(WorkflowResource.class);
+
     private final ProjectStoreManager rm;
     private final ScheduleStoreManager sm;
     private final SchedulerManager srm;
     private final TransactionManager tm;
+    private final AccessController ac;
+    private final DigdagMetrics metrics;
+
+    private final WorkflowService ws;
 
     @Inject
     public WorkflowResource(
             ProjectStoreManager rm,
             ScheduleStoreManager sm,
             SchedulerManager srm,
-            TransactionManager tm)
+            TransactionManager tm,
+            AccessController ac,
+            DigdagMetrics metrics,
+            WorkflowService ws)
     {
         this.rm = rm;
         this.sm = sm;
         this.srm = srm;
         this.tm = tm;
+        this.ac = ac;
+        this.metrics = metrics;
+        this.ws = ws;
     }
 
+    @DigdagTimed(category = "api", appendMethodName = true)
     // /<singular> style is deprecated. Use /api/workflows with filter instead
     @Deprecated
     @GET
@@ -88,60 +91,75 @@ public class WorkflowResource
             @QueryParam("project") String projName,
             @QueryParam("revision") String revName,
             @QueryParam("name") String wfName)
-            throws ResourceNotFoundException
+            throws ResourceNotFoundException, AccessControlException
     {
-        return tm.begin(() -> {
+        return tm.<RestWorkflowDefinition, ResourceNotFoundException, AccessControlException>begin(() -> {
             Preconditions.checkArgument(projName != null, "project= is required");
             Preconditions.checkArgument(wfName != null, "name= is required");
 
             ProjectStore rs = rm.getProjectStore(getSiteId());
-            StoredProject proj = rs.getProjectByName(projName);
+            StoredProject proj = rs.getProjectByName(projName); // check NotFound first
             StoredRevision rev;
+
             if (revName == null) {
-                rev = rs.getLatestRevision(proj.getId());
+                rev = rs.getLatestRevision(proj.getId()); // check NotFound first
             }
             else {
-                rev = rs.getRevisionByName(proj.getId(), revName);
+                rev = rs.getRevisionByName(proj.getId(), revName); // check NotFound first
             }
-            StoredWorkflowDefinition def = rs.getWorkflowDefinitionByName(rev.getId(), wfName);
+            StoredWorkflowDefinition def = rs.getWorkflowDefinitionByName(rev.getId(), wfName); // check NotFound first
+
+            ac.checkGetWorkflow( // AccessControl
+                    WorkflowTarget.of(getSiteId(), def.getName(), proj.getName()),
+                    getAuthenticatedUser());
+
             return RestModels.workflowDefinition(proj, rev, def);
-        }, ResourceNotFoundException.class);
+        }, ResourceNotFoundException.class, AccessControlException.class);
     }
 
+    @DigdagTimed(category="api", appendMethodName = true)
     @GET
     @Path("/api/workflows")
     @ApiOperation("List workflows")
     public RestWorkflowDefinitionCollection getWorkflowDefinitions(
-            @ApiParam(value="list workflows whose id is grater than this id for pagination", required=false)
+            @ApiParam(value="pagination. return workflows which id are greater than last_id with order 'asc', which id are less than the last_id with order 'desc'", required=false)
             @QueryParam("last_id") Long lastId,
             @ApiParam(value="number of workflows to return", required=false)
-            @QueryParam("count") Integer count)
-            throws ResourceNotFoundException
+            @QueryParam("count") Integer count,
+            @ApiParam(value="Sort order. 'asc' or 'desc'", defaultValue = "asc", required=false)
+            @DefaultValue("asc") @QueryParam("order") String orderDirection,
+            @ApiParam(value="name pattern to be partially matched", required=false)
+            @QueryParam("name_pattern") String namePattern,
+            @ApiParam(value="name pattern to be partially matched", required=false)
+            @DefaultValue("false") @QueryParam("search_project_name") Boolean searchProjectName
+    )
+            throws ResourceNotFoundException, AccessControlException
     {
-        return tm.begin(() -> {
-            List<StoredWorkflowDefinitionWithProject> defs =
-                    rm.getProjectStore(getSiteId())
-                            .getLatestActiveWorkflowDefinitions(Optional.fromNullable(count).or(100), Optional.fromNullable(lastId));
-            return RestModels.workflowDefinitionCollection(defs);
-        }, ResourceNotFoundException.class);
+        return ws.getWorkflows(
+                getSiteId(),
+                getAuthenticatedUser(),
+                Optional.fromNullable(lastId),
+                Optional.fromNullable(count),
+                orderDirection,
+                Optional.fromNullable(namePattern),
+                searchProjectName,
+                RestModels::workflowDefinitionCollection);
     }
 
+
+    @DigdagTimed(category = "api", value = "getWorkflowDefinitionById")
     @GET
     @Path("/api/workflows/{id}")
     @ApiOperation("Get a workflow")
     public RestWorkflowDefinition getWorkflowDefinition(
             @ApiParam(value="workflow id", required=true)
             @PathParam("id") long id)
-            throws ResourceNotFoundException
+            throws ResourceNotFoundException, AccessControlException
     {
-        return tm.begin(() -> {
-            StoredWorkflowDefinitionWithProject def =
-                    rm.getProjectStore(getSiteId())
-                            .getWorkflowDefinitionById(id);
-            return RestModels.workflowDefinition(def);
-        }, ResourceNotFoundException.class);
+        return ws.getWorkflow(getSiteId(), getAuthenticatedUser(), id, RestModels::workflowDefinition);
     }
 
+    @DigdagTimed(category = "api", appendMethodName = true)
     @GET
     @Path("/api/workflows/{id}/truncated_session_time")
     @ApiOperation("Get truncated local time based on the time zone of a workflow")
@@ -152,14 +170,18 @@ public class WorkflowResource
             @QueryParam("session_time") LocalTimeOrInstant localTime,
             @ApiParam(value="truncation mode - second, minute, hour, day, schedule, or next_schedule", required=false)
             @QueryParam("mode") SessionTimeTruncate mode)
-            throws ResourceNotFoundException
+            throws ResourceNotFoundException, AccessControlException
     {
-        return tm.begin(() -> {
+        return tm.<RestWorkflowSessionTime, ResourceNotFoundException, AccessControlException>begin(() -> {
             Preconditions.checkArgument(localTime != null, "session_time= is required");
 
             StoredWorkflowDefinitionWithProject def =
                     rm.getProjectStore(getSiteId())
-                            .getWorkflowDefinitionById(id);
+                            .getWorkflowDefinitionById(id); // check NotFound first
+
+            ac.checkGetWorkflow( // AccessControl
+                    WorkflowTarget.of(getSiteId(), def.getName(), def.getProject().getName()),
+                    getAuthenticatedUser());
 
             ZoneId timeZone = def.getTimeZone();
 
@@ -175,7 +197,7 @@ public class WorkflowResource
 
             return RestModels.workflowSessionTime(
                     def, truncated, timeZone);
-        }, ResourceNotFoundException.class);
+        }, ResourceNotFoundException.class, AccessControlException.class);
     }
 
     private Instant truncateSessionTime(

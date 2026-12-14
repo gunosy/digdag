@@ -22,6 +22,8 @@ public interface TaskRequest
 
     String getWorkflowName();
 
+    Optional<Long> getWorkflowDefinitionId();
+
     Optional<String> getRevision();
 
     long getTaskId();
@@ -44,11 +46,25 @@ public interface TaskRequest
 
     Instant getCreatedAt();
 
+    boolean isCancelRequested();
+
     Config getLocalConfig();
 
     Config getConfig();
 
     Config getLastStateParams();
+
+    @Value.Default
+    default int getRetryCount()
+    {
+        return 0;
+    }
+
+    @Value.Default
+    default Optional<Instant> getStartedAt()
+    {
+        return Optional.absent();
+    }
 
     static ImmutableTaskRequest.Builder builder()
     {

@@ -1,18 +1,16 @@
 plugins {
-    id 'com.github.johnrengelman.shadow' version '2.0.3'
-    id 'com.jfrog.bintray' version '1.8.1'
-    id 'com.github.kt3k.coveralls' version '2.6.3'
-    id 'com.github.spotbugs' version '1.6.2'
-    id 'net.ltgt.apt-idea' version '0.19'
+    id 'com.github.johnrengelman.shadow' version '5.2.0'
+    id 'com.github.kt3k.coveralls' version '2.10.1'
+    id 'com.github.spotbugs' version '4.0.5'
+    id 'net.ltgt.apt-idea' version '0.21'
 }
 
 apply plugin: 'com.github.johnrengelman.shadow'
 apply plugin: 'idea'
-apply plugin: 'maven'
 
 allprojects {
     group = 'io.digdag'
-    version = '0.9.43-SNAPSHOT'
+    version = '0.10.6-SNAPSHOT'
 
     ext {
         isSnapshotRelease = version.endsWith('-SNAPSHOT')
@@ -28,65 +26,31 @@ allprojects {
 
     apply plugin: 'idea'
     apply plugin: 'java'
+    apply plugin: 'java-test-fixtures'
     apply plugin: 'jacoco'
-    apply plugin: 'com.jfrog.bintray'
-    apply plugin: 'maven-publish'
     apply plugin: 'net.ltgt.apt-idea'
+    // 'maven' plugin is deprecated and replaced by 'maven-publish'.
+    // But it is required for task 'pom' which generates pom.xml in root and subproject root.
+    // ci/validate.sh call the task and run some mvn commands like 'enforcer'.
+    // But there is no enforcer rule definition. So it might be better to remove the task and the plugin.
+    apply plugin: 'maven'
 
     repositories {
         mavenCentral()
-        jcenter()
         maven {
-            url  "https://dl.bintray.com/digdag/maven"
-        }
-        maven {
-            url  "https://dl.bintray.com/digdag/maven-snapshots"
+            url "https://oss.sonatype.org/content/repositories/snapshots"
         }
     }
 
     jacoco {
-        toolVersion = '0.8.3'
+        toolVersion = '0.8.5'
     }
 
-    bintray {
-        user = System.getenv('BINTRAY_USER')
-        key = System.getenv('BINTRAY_KEY')
-
-        publications = ['mavenJava']
-
-        filesSpec {
-            // include digdag-<version>.jar built by 'cli' task
-            from "pkg/digdag-${project.version}.jar"
-            into "."
-        }
-
-        dryRun = false
-        publish = true
-
-        pkg {
-            userOrg = 'digdag'
-            if (project.ext.isSnapshotRelease) {
-                repo = 'maven-snapshots'
-                name = 'digdag-snapshots'
-            }
-            else {
-                repo = 'maven'
-                name = 'digdag'
-            }
-            licenses = ['Apache-2.0']
-            publicDownloadNumbers = true
-
-            version {
-                name = project.version
-                released = new Date().format("yyyy-MM-dd'T'HH:mm:ss.SSSZ")
-                vcsTag = "v${project.version}"
-            }
-        }
-    }
 }
 
 subprojects {
-    apply plugin: 'maven'
+    apply plugin: 'maven-publish'
+    apply plugin: 'signing'
     apply plugin: 'com.github.spotbugs'
 
     sourceCompatibility = 1.8
@@ -96,24 +60,35 @@ subprojects {
     compileTestJava.options.encoding = 'UTF-8'
 
     dependencies {
-        compile 'org.slf4j:slf4j-api:1.7.21'
+        compile 'org.slf4j:slf4j-api:1.7.25'
+        compile group: 'io.micrometer', name: 'micrometer-core', version: '1.2.0'
+        compile group: 'io.micrometer', name: 'micrometer-registry-jmx', version: '1.2.0'
+        compile(group: 'io.github.yoyama', name: 'fluency-meter-registory_2.12', version: '0.4.0') {
+            exclude group: 'com.fasterxml.jackson.core', module: 'jackson-databind'
+            exclude group: 'org.slf4j', module: 'slf4j-api'
+            exclude group: 'org.msgpack', module: 'msgpack-core'
+        }
 
         compileOnly "org.immutables:value:2.3.9:annotations"
         testCompileOnly "org.immutables:value:2.3.9:annotations"
         annotationProcessor "org.immutables:value:2.3.9"
         testAnnotationProcessor "org.immutables:value:2.3.9"
 
-        testCompile 'junit:junit:4.12'
+        testCompile 'junit:junit:4.13.2'
         testCompile 'org.hamcrest:hamcrest-library:1.3'
         testCompile 'org.mockito:mockito-core:1.10.19'
         testCompile 'pl.pragmatists:JUnitParams:1.0.5'
+        testImplementation 'org.powermock:powermock-api-mockito:1.6.6'
+        testImplementation 'org.powermock:powermock-module-junit4:1.6.6'
+        testFixturesImplementation 'junit:junit:4.13.2'
     }
 
     ext {
-        jacksonVersion = "2.9.9"
-        jacksonDatabindVersion = "2.9.9"
-        awsJavaSdkVersion = "1.11.63"
-        guavaVersion = "27.1-jre"
+        jacksonVersion = "2.9.10"
+        jacksonDatabindVersion = "2.9.10"
+        awsJavaSdkVersion = "1.12.270"
+        guavaVersion = "30.1.1-jre"
+        guiceVersion = "5.0.1"
     }
 
     tasks.withType(JavaCompile) {
@@ -121,14 +96,21 @@ subprojects {
     }
 
     spotbugs {
-        toolVersion = '3.1.5'
+        toolVersion = '4.0.1'
         effort = 'max'
         reportLevel = 'high'
         ignoreFailures = true
         excludeFilter = file("${rootProject.projectDir}/config/findbugs-exclude.xml")
     }
 
-    tasks.withType(com.github.spotbugs.SpotBugsTask) {
+    spotbugsMain {
+        reports {
+            xml.enabled = false
+            html.enabled = true
+        }
+    }
+
+    spotbugsTest {
         reports {
             xml.enabled = false
             html.enabled = true
@@ -136,16 +118,20 @@ subprojects {
     }
 
     jacocoTestReport {
+        dependsOn test
+        reports {
+            xml.enabled = false
+            html.enabled = false
+        }
+        onlyIf = { true }
         // exclude classes generated by Immutables
         afterEvaluate {
-            classDirectories = files(classDirectories.files.collect {
+            classDirectories.setFrom(files(classDirectories.files.collect {
                 fileTree(dir: it, exclude: ['**/Immutable*'])
-            })
+            }))
+            executionData.setFrom(fileTree(buildDir).include("/jacoco/*.exec"))
         }
     }
-
-    // "./gradlew check" runs jacocoTestReport
-    check.dependsOn('jacocoTestReport')
 
     test {
         testLogging {
@@ -174,11 +160,17 @@ subprojects {
         doFirst {
             // used by TemporaryDigdagServer
             if (jacoco.enabled) {
-                def workingDir = getWorkingDir()
-                setWorkingDir('/')  // let jacoco.getAsJvmArg generate absolute path
-                environment "JACOCO_JVM_ARG", jacoco.getAsJvmArg()
-                setWorkingDir(workingDir)
+                def workingDir = getWorkingDir().getAbsolutePath().replaceAll("^[A-Z]:", '').replaceAll('\\\\', '/')
+                // Transform relative path to the jar to absolute path.
+                def jvmArg = jacoco.getAsJvmArg().replaceAll('javaagent:build', 'javaagent:' + workingDir + '/build')
+                logger.info("JACOCO_JVM_ARG:" + jvmArg)
+                environment "JACOCO_JVM_ARG", jvmArg
             }
+        }
+        jacoco {
+            enabled = true
+            destinationFile = file("$buildDir/jacoco/${name}.exec")
+            excludes = ['**/Immutable*', '*Immutable*', 'generated/**']
         }
     }
 
@@ -190,15 +182,15 @@ subprojects {
     }
 
     task testsJar(type: Jar) {
-        classifier = 'tests'
+        archiveClassifier = 'tests'
         from sourceSets.test.output
     }
     task sourcesJar(type: Jar) {
-        classifier = 'sources'
+        archiveClassifier = 'sources'
         from sourceSets.main.allSource
     }
     task javadocJar(type: Jar) {
-        classifier = 'javadoc'
+        archiveClassifier = 'javadoc'
         from javadoc
     }
 
@@ -267,41 +259,99 @@ subprojects {
         }
     }
 
-    publishing {
-        publications {
-            if (![project(":digdag-docs")].contains(project)) {
+    // digdag-docs is out of target on publish
+    if (![project(":digdag-docs")].contains(project)) {
+        publishing {
+            publications {
                 mavenJava(MavenPublication) {
                     from components.java
                     afterEvaluate {
                         artifact testsJar
                         artifact sourcesJar
                         artifact javadocJar
-
                         pom.withXml(pomXmlModifier)
                     }
+                    pom {  // https://central.sonatype.org/pages/requirements.html
+                        name = "${project.name}"
+                        afterEvaluate { project ->
+                            description = "Digdag"
+                        }
+                        url = "https://www.digdag.io/"
+                        licenses {
+                            license {
+                                // http://central.sonatype.org/pages/requirements.html#license-information
+                                name = "The Apache License, Version 2.0"
+                                url = "https://www.apache.org/licenses/LICENSE-2.0.txt"
+                            }
+                        }
+                        developers {
+                            developer {
+                                name = "Sadayuki Furuhashi"
+                                email = "frsyuki@gmail.com"
+                            }
+                            developer {
+                                name = "Muga Nishizawa"
+                                email = "muga.nishizawa@gmail.com"
+                            }
+                            developer {
+                                name = "Mitsunori Komatsu"
+                                email = "komamitsu@gmail.com"
+                            }
+                            developer {
+                                name = "You Yamagata"
+                                email = "youy.bg8@gmail.com"
+                            }
+                            developer {
+                                name = "Shota Suzuki"
+                                email = "aqr.aqua@gmail.com"
+                            }
+                        }
+                        scm {
+                            connection = "scm:git:git://github.com/treasure-data/digdag.git"
+                            developerConnection = "scm:git:git@github.com:treasure-data/digdag.git"
+                            url = "https://github.com/treasure-data/digdag"
+                        }
+                    }
                 }
+            }
+            repositories {
+                maven {  // publishMavenJavaPublicationToMavenCentralRepository
+                    name = "mavenCentral"
+                    if (project.ext.isSnapshotRelease) {
+                        url "https://oss.sonatype.org/content/repositories/snapshots"
+                    } else {
+                        url "https://oss.sonatype.org/service/local/staging/deploy/maven2"
+                    }
+                    credentials {
+                        username = project.hasProperty("ossrhUsername") ? ossrhUsername : ""
+                        password = project.hasProperty("ossrhPassword") ? ossrhPassword : ""
+                    }
+                }
+            }
+        }
+        if (project.hasProperty('signing.gnupg.keyName')) {
+            signing {
+                useGpgCmd()
+                sign publishing.publications.mavenJava
             }
         }
     }
 }
 
 jacocoTestReport {
-    dependsOn = subprojects.test
-    sourceDirectories = files(subprojects.sourceSets.main.allSource.srcDirs)
-    classDirectories =  files(subprojects.sourceSets.main.output)
-    executionData = files(subprojects.jacocoTestReport.executionData)
+    dependsOn = subprojects.jacocoTestReport
     reports {
         xml.enabled = true
         html.enabled = true
     }
     onlyIf = { true }
-    doFirst {
-        executionData = files(executionData.findAll { it.exists() })
-    }
+    sourceDirectories.setFrom(files(subprojects.sourceSets.main.allSource.srcDirs.flatten()))
+    classDirectories.setFrom(files(subprojects.sourceSets.main.output.flatten()))
+    executionData.setFrom(subprojects.jacocoTestReport.executionData)
     afterEvaluate {
-        classDirectories = files(classDirectories.files.collect {
+        classDirectories.setFrom(files(classDirectories.files.collect {
             fileTree(dir: it, exclude: ['**/Immutable*'])
-        })
+        }))
     }
 }
 check.dependsOn('jacocoTestReport')
@@ -312,32 +362,64 @@ coveralls {
 
 wrapper {
     // Find the latest version at https://gradle.org/releases/
-    gradleVersion = '4.8'
+    gradleVersion = '6.9.2'
 }
 
 project(':digdag-ui') {
-    task buildUi {
-        inputs.files fileTree(dir: ".", include: ["*.js", "*.jsx", "config/*"])
-        outputs.dir "public"
-
+    task dependenciesUi {
         doFirst {
             exec {
                 // npm ci requires npm version 5.7 or more.
                 commandLine System.env.NPM ?: "npm", "ci"
             }
+        }
+    }
+
+    task buildUi {
+        inputs.files fileTree(dir: ".", include: ["*.js", "*.jsx", "*.ts", "*.tsx", "config/*"])
+        outputs.dir "public"
+
+        doFirst {
             exec {
                 commandLine System.env.NPM ?: "npm", "run", "build"
                 environment "SHA", "assets"
             }
         }
+
+        dependsOn('dependenciesUi')
+
+        // include public/* in the jar file
+        processResources {
+            from '.'
+            include 'public/**/*'
+        }
+        processResources.dependsOn('buildUi')
     }
 
-    // include public/* in the jar file
-    processResources {
-        from '.'
-        include 'public/**/*'
+    task testUi {
+        doFirst {
+            exec {
+                commandLine System.env.NPM ?: "npm", "run", "test"
+            }
+        }
+
+        dependsOn('dependenciesUi')
     }
-    processResources.dependsOn('buildUi')
+    test.dependsOn('testUi')
+
+    task checkUi {
+        doFirst {
+            exec {
+                commandLine System.env.NPM ?: "npm", "run", "lint"
+            }
+            exec {
+                commandLine System.env.NPM ?: "npm", "run", "type"
+            }
+        }
+
+        dependsOn('dependenciesUi')
+    }
+    check.dependsOn('checkUi')
 }
 
 project(':digdag-cli') {
@@ -401,7 +483,6 @@ task cli(dependsOn: ':digdag-cli:shadowJar') {
     }
 }
 
-bintrayUpload.dependsOn('cli')
 
 task classpath(dependsOn: [':digdag-cli:classpath']){
     doLast {
@@ -426,12 +507,14 @@ clean {
 }
 
 task release() {
-    dependsOn subprojects.publish
-    dependsOn bintrayUpload
+    release.mustRunAfter cli
+    dependsOn subprojects.findAll{it.name != "digdag-docs" }.publishMavenJavaPublicationToMavenCentralRepository
+    //ToDo upload executable to GitHub
     doLast {
         println "Released ${project.version}."
     }
 }
+
 check.dependsOn('releaseCheck')
 
 task setVersion {
@@ -513,7 +596,6 @@ task releaseCheck {
 }
 
 // Utility task to release a snapshot version with a fixed version number.
-// Bintray doesn't allow releasing -SNAPSHOT version.
 task releaseSnapshot(type: Exec) {
     commandLine "bash", "-c", "./gradlew -PsnapshotVersion=\$(TZ=UTC git log -n 1 --pretty='format:%ad-%H' --date 'format-local:%Y%m%dT%H%M%S') release"
 }
@@ -528,15 +610,6 @@ task pom {
                     project {
                         build {
                             sourceEncoding 'UTF-8'
-                        }
-                    }
-                }
-                repositories {
-                    repository {
-                        id 'jcenter'
-                        url 'https://jcenter.bintray.com'
-                        releases {
-                            enabled 'true'
                         }
                     }
                 }

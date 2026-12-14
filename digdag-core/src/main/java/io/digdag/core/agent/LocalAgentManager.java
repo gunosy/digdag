@@ -1,8 +1,6 @@
 package io.digdag.core.agent;
 
 import java.util.function.Supplier;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ExecutorService;
 import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
 import com.google.inject.Inject;
@@ -11,7 +9,9 @@ import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import io.digdag.core.BackgroundExecutor;
 import io.digdag.core.ErrorReporter;
 import io.digdag.core.database.TransactionManager;
-import io.digdag.core.queue.TaskQueueServerManager;
+import io.digdag.spi.AccountRouting;
+import io.digdag.spi.AccountRoutingFactory;
+import io.digdag.spi.metrics.DigdagMetrics;
 
 public class LocalAgentManager
         implements BackgroundExecutor
@@ -24,16 +24,20 @@ public class LocalAgentManager
     private ErrorReporter errorReporter = ErrorReporter.empty();
 
     @Inject
+    private DigdagMetrics metrics;
+
+    @Inject
     public LocalAgentManager(
             AgentConfig config,
             AgentId agentId,
             TaskServerApi taskServer,
             OperatorManager operatorManager,
-            TransactionManager transactionManager)
+            TransactionManager transactionManager,
+            AccountRoutingFactory acrouteFactory)
     {
         if (config.getEnabled()) {
             this.agentFactory =
-                    () -> new MultiThreadAgent(config, agentId, taskServer, operatorManager, transactionManager, errorReporter);
+                    () -> new MultiThreadAgent(config, agentId, taskServer, operatorManager, transactionManager, errorReporter, metrics, acrouteFactory);
         }
         else {
             this.agentFactory = null;

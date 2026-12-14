@@ -1,10 +1,8 @@
 package io.digdag.standards.operator.td;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Optional;
-import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import com.treasuredata.client.TDClientHttpNotFoundException;
@@ -15,10 +13,12 @@ import io.digdag.client.config.Config;
 import io.digdag.client.config.ConfigException;
 import io.digdag.client.config.ConfigFactory;
 import io.digdag.client.config.ConfigKey;
+import io.digdag.commons.ThrowablesUtil;
 import io.digdag.core.Environment;
 import io.digdag.spi.Operator;
 import io.digdag.spi.OperatorFactory;
 import io.digdag.spi.OperatorContext;
+import io.digdag.spi.TaskRequest;
 import io.digdag.spi.TaskResult;
 import io.digdag.spi.TemplateEngine;
 import io.digdag.standards.operator.DurationInterval;
@@ -65,13 +65,15 @@ public class TdOperatorFactory
     private final Map<String, String> env;
 
     private final Config systemConfig;
+    private final BaseTDClientFactory clientFactory;
 
     @Inject
-    public TdOperatorFactory(TemplateEngine templateEngine, @Environment Map<String, String> env, Config systemConfig)
+    public TdOperatorFactory(TemplateEngine templateEngine, @Environment Map<String, String> env, Config systemConfig, BaseTDClientFactory clientFactory)
     {
         this.templateEngine = templateEngine;
         this.env = env;
         this.systemConfig = systemConfig;
+        this.clientFactory = clientFactory;
     }
 
     public String getType()
@@ -82,7 +84,7 @@ public class TdOperatorFactory
     @Override
     public Operator newOperator(OperatorContext context)
     {
-        return new TdOperator(context);
+        return new TdOperator(context, clientFactory);
     }
 
     private class TdOperator
@@ -97,6 +99,7 @@ public class TdOperatorFactory
         private final int jobRetry;
         private final String engine;
         private final Optional<String> engineVersion;
+        private final Optional<String> hiveEngineVersion;
         private final Optional<String> poolName;
         private final Optional<String> downloadFile;
         private final Optional<String> resultConnection;
@@ -105,9 +108,9 @@ public class TdOperatorFactory
         private final boolean storeLastResults;
         private final boolean preview;
 
-        private TdOperator(OperatorContext context)
+        private TdOperator(OperatorContext context, BaseTDClientFactory clientFactory)
         {
-            super(context, env, systemConfig);
+            super(context, env, systemConfig, clientFactory);
 
             this.params = request.getConfig().mergeDefault(
                     request.getConfig().getNestedOrGetEmpty("td"));
@@ -150,6 +153,7 @@ public class TdOperatorFactory
             this.preview = params.get("preview", boolean.class, false);
 
             this.engineVersion = params.getOptional("engine_version", String.class);
+            this.hiveEngineVersion = params.getOptional("hive_engine_version", String.class);
         }
 
         @Override
@@ -181,6 +185,8 @@ public class TdOperatorFactory
         protected String startJob(TDOperator op, String domainKey)
         {
             String stmt;
+            Optional<String> ev = engineVersion;
+
             switch(engine) {
                 case "presto":
                     if (insertInto.isPresent()) {
@@ -211,17 +217,23 @@ public class TdOperatorFactory
                     else {
                         stmt = query;
                     }
+
+                    if (hiveEngineVersion.isPresent()) {
+                        ev = hiveEngineVersion;
+                    }
                     break;
 
                 default:
                     throw new ConfigException("Unknown 'engine:' option (available options are: hive and presto): "+engine);
             }
 
+            final String sql = wrapStmtWithComment(request, stmt);
+
             TDJobRequest req = new TDJobRequestBuilder()
                     .setResultOutput(resultUrl.transform(t -> t.format(context.getSecrets())).orNull())
                     .setType(engine)
                     .setDatabase(op.getDatabase())
-                    .setQuery(stmt)
+                    .setQuery(sql)
                     .setRetryLimit(jobRetry)
                     .setPriority(priority)
                     .setPoolName(poolName.orNull())
@@ -229,11 +241,11 @@ public class TdOperatorFactory
                     .setResultConnectionId(resultConnection.transform(name -> getResultConnectionId(name, op)))
                     .setResultConnectionSettings(resultSettings.transform(t -> t.format(context.getSecrets())))
                     .setDomainKey(domainKey)
-                    .setEngineVersion(engineVersion.transform(e -> TDJob.EngineVersion.fromString(e)).orNull())
+                    .setEngineVersion(ev.transform(e -> TDJob.EngineVersion.fromString(e)).orNull())
                     .createTDJobRequest();
 
             String jobId = op.submitNewJobWithRetry(req);
-            logger.info("Started {} job id={}:\n{}", engine, jobId, stmt);
+            logger.info("Started {} job id={}:\n{}", engine, jobId, sql);
 
             return jobId;
         }
@@ -405,7 +417,7 @@ public class TdOperatorFactory
                 td.set("last_results", new ObjectMapper().readTree(lastResults.toJson()));
             }
             catch (IOException ex) {
-                throw Throwables.propagate(ex);
+                throw ThrowablesUtil.propagate(ex);
             }
 
             return cf.create().set("td", td);
@@ -530,5 +542,19 @@ public class TdOperatorFactory
         else {
             return escapedValue.toString();
         }
+    }
+
+    @VisibleForTesting
+    static String wrapStmtWithComment(TaskRequest request, String stmt)
+    {
+        return new StringBuilder()
+                .append("-- project_id: ").append(request.getProjectId()).append("\n")
+                .append("-- project_name: ").append(request.getProjectName().or("")).append("\n")
+                .append("-- workflow_name: ").append(request.getWorkflowName()).append("\n")
+                .append("-- session_id: ").append(request.getSessionId()).append("\n")
+                .append("-- attempt_id: ").append(request.getAttemptId()).append("\n")
+                .append("-- task_name: ").append(request.getTaskName()).append("\n")
+                .append(stmt)
+                .toString();
     }
 }

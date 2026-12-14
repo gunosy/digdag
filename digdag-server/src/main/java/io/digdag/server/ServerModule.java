@@ -5,18 +5,21 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.jaxrs.json.JacksonJsonProvider;
 import com.google.inject.Inject;
 import com.google.inject.Scopes;
+import com.google.inject.multibindings.Multibinder;
 import io.digdag.client.DigdagVersion;
+import io.digdag.client.config.Config;
 import io.digdag.client.config.ConfigException;
 import io.digdag.core.crypto.SecretCrypto;
 import io.digdag.core.crypto.SecretCryptoProvider;
 import io.digdag.core.database.DatabaseSecretControlStoreManager;
 import io.digdag.core.database.DatabaseSecretStoreManager;
-import io.digdag.core.plugin.PluginSet;
 import io.digdag.core.repository.ModelValidationException;
 import io.digdag.core.repository.ResourceConflictException;
 import io.digdag.core.repository.ResourceLimitExceededException;
 import io.digdag.core.repository.ResourceNotFoundException;
 import io.digdag.guice.rs.GuiceRsModule;
+import io.digdag.server.ac.DefaultAccessController;
+import io.digdag.server.auth.BasicAuthenticatorFactory;
 import io.digdag.server.rs.AdminResource;
 import io.digdag.server.rs.AdminRestricted;
 import io.digdag.server.rs.AttemptResource;
@@ -27,10 +30,17 @@ import io.digdag.server.rs.SessionResource;
 import io.digdag.server.rs.UiResource;
 import io.digdag.server.rs.VersionResource;
 import io.digdag.server.rs.WorkflowResource;
+import io.digdag.server.rs.project.PutProjectsValidator;
+import io.digdag.server.service.ProjectService;
+import io.digdag.server.service.WorkflowService;
+import io.digdag.spi.AuthenticatedUser;
 import io.digdag.spi.Authenticator;
+import io.digdag.spi.AuthenticatorFactory;
 import io.digdag.spi.SecretControlStoreManager;
 import io.digdag.spi.SecretStoreManager;
 import io.digdag.spi.StorageFileNotFoundException;
+import io.digdag.spi.ac.AccessControlException;
+import io.digdag.spi.ac.AccessController;
 import io.swagger.jaxrs.config.BeanConfig;
 import io.swagger.jaxrs.listing.ApiListingResource;
 import io.swagger.jaxrs.listing.SwaggerSerializers;
@@ -74,11 +84,11 @@ public class ServerModule
             .addProvider(AdminRestrictedFilter.class)
             ;
         bindResources(builder);
+        bindAuthorization();
         bindAuthenticator();
         bindExceptionhandlers(builder);
         bindSecrets();
         bindUiApplication();
-
         if (serverConfig.getEnableSwagger()) {
             enableSwagger(builder);
         }
@@ -93,6 +103,8 @@ public class ServerModule
 
     protected void bindResources(ApplicationBindingBuilder builder)
     {
+        binder().bind(WorkflowService.class).in(Scopes.SINGLETON);
+        binder().bind(ProjectService.class).in(Scopes.SINGLETON);
         builder.addResources(
                 ProjectResource.class,
                 WorkflowResource.class,
@@ -107,12 +119,20 @@ public class ServerModule
 
     protected void bindAuthenticator()
     {
-        binder().bind(Authenticator.class).toProvider(AuthenticatorProvider.class);
+        Multibinder.newSetBinder(binder(), AuthenticatorFactory.class)
+            .addBinding().to(BasicAuthenticatorFactory.class).in(Scopes.SINGLETON);
+        binder().bind(Authenticator.class).toProvider(AuthenticatorProvider.class).in(Scopes.SINGLETON);
+    }
+
+    protected void bindAuthorization()
+    {
+        binder().bind(AccessController.class).to(DefaultAccessController.class).in(Scopes.SINGLETON);
     }
 
     protected void bindExceptionhandlers(ApplicationBindingBuilder builder)
     {
         builder
+            .addProviderInstance(new GenericJsonExceptionHandler<AccessControlException>(Response.Status.FORBIDDEN) { })
             .addProviderInstance(new GenericJsonExceptionHandler<ResourceNotFoundException>(Response.Status.NOT_FOUND) { })
             .addProviderInstance(new GenericJsonExceptionHandler<StorageFileNotFoundException>(Response.Status.NOT_FOUND) { })
             .addProviderInstance(new GenericJsonExceptionHandler<ResourceConflictException>(Response.Status.CONFLICT) { })
@@ -163,33 +183,6 @@ public class ServerModule
         public JacksonJsonProvider get()
         {
             return new JacksonJsonProvider(mapper);
-        }
-    }
-
-    public static class AuthenticatorProvider
-            implements com.google.inject.Provider<Authenticator>
-    {
-        private final Authenticator authenticator;
-
-        @Inject
-        public AuthenticatorProvider(PluginSet.WithInjector pluginSet, ServerConfig serverConfig)
-        {
-            List<Authenticator> authenticators = pluginSet.getServiceProviders(Authenticator.class);
-            String configuredAuthenticatorClass = serverConfig.getAuthenticatorClass();
-
-            for (Authenticator candidate : authenticators) {
-                if (candidate.getClass().getName().equals(configuredAuthenticatorClass)) {
-                    authenticator = candidate;
-                    return;
-                }
-            }
-            throw new IllegalArgumentException("Configured authenticatorClass not found: " + configuredAuthenticatorClass);
-        }
-
-        @Override
-        public Authenticator get()
-        {
-            return authenticator;
         }
     }
 
@@ -252,8 +245,8 @@ public class ServerModule
             }
 
             // Only allow admin users
-            Boolean admin = (Boolean) request.getAttribute("admin");
-            if (admin == null || !admin) {
+            final AuthenticatedUser user = (AuthenticatedUser) request.getAttribute("authenticatedUser");
+            if (user == null || !user.isAdmin()) {
                 throw new ForbiddenException();
             }
         }

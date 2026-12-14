@@ -9,6 +9,7 @@ import junitparams.Parameters;
 import junitparams.custom.combined.CombinedParameters;
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Ignore;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -29,8 +30,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.isEmptyOrNullString;
 import static org.hamcrest.Matchers.not;
-import static org.junit.Assert.assertThat;
-import static org.junit.Assume.assumeThat;
+import static org.hamcrest.MatcherAssert.assertThat;
 import static utils.TestUtils.addWorkflow;
 import static utils.TestUtils.attemptFailure;
 import static utils.TestUtils.attemptSuccess;
@@ -42,6 +42,10 @@ import static utils.TestUtils.pushAndStart;
 import static utils.TestUtils.pushProject;
 import static utils.TestUtils.runWorkflow;
 
+//
+//Skip all tests until fix http access to TD API
+// 
+@Ignore
 @RunWith(JUnitParamsRunner.class)
 public class TdWaitIT
 {
@@ -67,7 +71,7 @@ public class TdWaitIT
     public void setUp()
             throws Exception
     {
-        assumeThat(TD_API_KEY, not(isEmptyOrNullString()));
+        assertThat(TD_API_KEY, not(isEmptyOrNullString()));
 
         proxyServer = TestUtils.startRequestFailingProxy(5);
 
@@ -147,6 +151,10 @@ public class TdWaitIT
         }
     }
 
+    //
+    //Skip all tests until fix http access to TD API
+    //
+    @Ignore
     public static class BadQueryFailureIT
             extends TdWaitIT
     {
@@ -164,6 +172,10 @@ public class TdWaitIT
         }
     }
 
+    //
+    //Skip all tests until fix http access to TD API
+    //
+    @Ignore
     public static class TableThatAlreadyExistsWithDefaults
             extends TdWaitIT
     {
@@ -181,6 +193,10 @@ public class TdWaitIT
         }
     }
 
+    //
+    //Skip all tests until fix http access to TD API
+    //
+    @Ignore
     public static class QuirkyQueries
             extends TdWaitIT
     {
@@ -200,6 +216,10 @@ public class TdWaitIT
         }
     }
 
+    //
+    //Skip all tests until fix http access to TD API
+    //
+    @Ignore
     public static class TableThatAlreadyExists
             extends TdWaitIT
     {
@@ -224,6 +244,10 @@ public class TdWaitIT
         }
     }
 
+    //
+    //Skip all tests until fix http access to TD API
+    //
+    @Ignore
     public static class Truthiness
             extends TdWaitIT
     {
@@ -244,6 +268,10 @@ public class TdWaitIT
         }
     }
 
+    //
+    //Skip all tests until fix http access to TD API
+    //
+    @Ignore
     public static class Falsiness
             extends TdWaitIT
     {
@@ -267,6 +295,10 @@ public class TdWaitIT
         }
     }
 
+    //
+    //Skip all tests until fix http access to TD API
+    //
+    @Ignore
     public static class TableThatDoesNotYetExistHiveIT
             extends TdWaitIT
     {
@@ -279,6 +311,10 @@ public class TdWaitIT
         }
     }
 
+    //
+    //Skip all tests until fix http access to TD API
+    //
+    @Ignore
     public static class TableWithRowsThatDoesNotYetExistHiveIT
             extends TdWaitIT
     {
@@ -291,6 +327,10 @@ public class TdWaitIT
         }
     }
 
+    //
+    //Skip all tests until fix http access to TD API
+    //
+    @Ignore
     public static class TableThatDoesNotYetExistPrestoIT
             extends TdWaitIT
     {
@@ -303,6 +343,10 @@ public class TdWaitIT
         }
     }
 
+    //
+    //Skip all tests until fix http access to TD API
+    //
+    @Ignore
     public static class TableWithRowsThatDoesNotYetExistPrestoIT
             extends TdWaitIT
     {
@@ -392,6 +436,10 @@ public class TdWaitIT
         assertThat(Files.exists(outfile), is(true));
     }
 
+    //
+    //Skip all tests until fix http access to TD API
+    //
+    @Ignore
     public static class TooSmallPollIntervalFailureIT
             extends TdWaitIT
     {

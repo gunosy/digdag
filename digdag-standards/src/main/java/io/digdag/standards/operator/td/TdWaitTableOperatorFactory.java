@@ -52,15 +52,17 @@ public class TdWaitTableOperatorFactory
     private final DurationInterval pollInterval;
     private final DurationInterval retryInterval;
     private final SystemDefaultConfig systemDefaultConfig;
+    private final BaseTDClientFactory clientFactory;
 
     @Inject
-    public TdWaitTableOperatorFactory(Config systemConfig, @Environment Map<String, String> env)
+    public TdWaitTableOperatorFactory(Config systemConfig, @Environment Map<String, String> env, BaseTDClientFactory clientFactory)
     {
         super("td.wait", systemConfig);
         this.pollInterval = TDOperator.pollInterval(systemConfig);
         this.retryInterval = TDOperator.retryInterval(systemConfig);
         this.systemDefaultConfig = TDOperator.systemDefaultConfig(systemConfig);
         this.env = env;
+        this.clientFactory = clientFactory;
     }
 
     public String getType()
@@ -85,6 +87,7 @@ public class TdWaitTableOperatorFactory
         private final int rows;
         private final String engine;
         private final Optional<String> engineVersion;
+        private final Optional<String> hiveEngineVersion;
         private final int priority;
         private final Optional<String> poolName;
         private final int jobRetry;
@@ -109,12 +112,13 @@ public class TdWaitTableOperatorFactory
             this.jobRetry = params.get("job_retry", int.class, 0);
             this.state = TaskState.of(request);
             this.engineVersion = params.getOptional("engine_version", String.class);
+            this.hiveEngineVersion = params.getOptional("hive_engine_version", String.class);
         }
 
         @Override
         public TaskResult runTask()
         {
-            try (TDOperator op = TDOperator.fromConfig(systemDefaultConfig, env, params, context.getSecrets().getSecrets("td"))) {
+            try (TDOperator op = TDOperator.fromConfig(clientFactory, systemDefaultConfig, env, params, context.getSecrets().getSecrets("td"))) {
 
                 // Check if table exists using rest api
                 if (!state.params().get(TABLE_EXISTS, Boolean.class, false)) {
@@ -145,7 +149,7 @@ public class TdWaitTableOperatorFactory
                 if (!done) {
                     throw state.pollingTaskExecutionException(tablePollInterval);
                 }
-
+                logger.info("Finished. Last job id={}", job.getJobId());
                 // The row count condition was fulfilled. We're done.
                 return TaskResult.empty(request);
             }
@@ -198,6 +202,11 @@ public class TdWaitTableOperatorFactory
         String startJob(TDOperator op, String domainKey)
         {
             String query = createQuery();
+            Optional<String> ev = engineVersion;
+
+            if (engine.equals("hive") && hiveEngineVersion.isPresent()) {
+                ev = hiveEngineVersion;
+            }
 
             TDJobRequest req = new TDJobRequestBuilder()
                     .setType(engine)
@@ -207,11 +216,17 @@ public class TdWaitTableOperatorFactory
                     .setPriority(priority)
                     .setPoolName(poolName.orNull())
                     .setDomainKey(domainKey)
-                    .setEngineVersion(engineVersion.transform(e -> TDJob.EngineVersion.fromString(e)).orNull())
+                    .setEngineVersion(ev.transform(e -> TDJob.EngineVersion.fromString(e)).orNull())
                     .createTDJobRequest();
 
             String jobId = op.submitNewJobWithRetry(req);
-            logger.info("Started {} job id={}:\n{}", engine, jobId, query);
+            if (request.getLastStateParams().getOptional("__last_job_id", String.class).isPresent()) {
+                logger.debug("Started {} job id={}:\n{}", engine, jobId, query);
+            }
+            else {
+                logger.info("Started {} job id={}:\n{}", engine, jobId, query);
+            }
+            state.params().set("__last_job_id", jobId);
             return jobId;
         }
 

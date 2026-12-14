@@ -1,13 +1,17 @@
 package io.digdag.core.database;
 
-import com.google.common.base.Throwables;
 import com.google.common.base.Optional;
 import com.google.inject.Provider;
+import io.digdag.client.config.Config;
 import io.digdag.client.config.ConfigFactory;
+import io.digdag.commons.ThrowablesUtil;
+import io.digdag.core.Limits;
+import io.digdag.core.acroute.DefaultAccountRoutingFactory;
 import io.digdag.core.agent.AgentId;
 import io.digdag.core.workflow.TaskQueueDispatcher;
 import io.digdag.core.workflow.WorkflowCompiler;
 import io.digdag.core.workflow.WorkflowExecutor;
+import io.digdag.metrics.StdDigdagMetrics;
 import io.digdag.spi.TaskQueueRequest;
 
 import static io.digdag.client.DigdagClient.objectMapper;
@@ -34,7 +38,7 @@ public class DatabaseFactory
         return tm;
     }
 
-    public <T> T begin(TransactionManager.SupplierInTransaction<T, Exception, RuntimeException, RuntimeException> func)
+    public <T> T begin(TransactionManager.SupplierInTransaction<T, Exception, RuntimeException, RuntimeException, RuntimeException> func)
             throws Exception
     {
         return tm.begin(func, Exception.class);
@@ -55,7 +59,7 @@ public class DatabaseFactory
         void run() throws Exception;
     }
 
-    public <T> T autoCommit(TransactionManager.SupplierInTransaction<T, Exception, RuntimeException, RuntimeException> func)
+    public <T> T autoCommit(TransactionManager.SupplierInTransaction<T, Exception, RuntimeException, RuntimeException, RuntimeException> func)
             throws Exception
     {
         return tm.autoCommit(func, Exception.class);
@@ -93,6 +97,13 @@ public class DatabaseFactory
     public WorkflowExecutor getWorkflowExecutor()
     {
         ConfigFactory configFactory = createConfigFactory();
+        Config systemConfig = configFactory.create();
+        return getWorkflowExecutor(configFactory, systemConfig);
+
+    }
+
+    public WorkflowExecutor getWorkflowExecutor(ConfigFactory configFactory, Config systemConfig)
+    {
         return new WorkflowExecutor(
                 getProjectStoreManager(),
                 getSessionStoreManager(),
@@ -101,7 +112,11 @@ public class DatabaseFactory
                 new WorkflowCompiler(),
                 configFactory,
                 objectMapper(),
-                configFactory.create());
+                systemConfig,
+                new Limits(systemConfig),
+                StdDigdagMetrics.empty(),
+                new DefaultAccountRoutingFactory(systemConfig)
+        );
     }
 
     public DatabaseSecretControlStoreManager getSecretControlStoreManager(String secret)
@@ -138,7 +153,7 @@ public class DatabaseFactory
             closeable.close();
         }
         catch (Exception ex) {
-            throw Throwables.propagate(ex);
+            throw ThrowablesUtil.propagate(ex);
         }
     }
 }

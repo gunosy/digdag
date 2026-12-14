@@ -1,5 +1,6 @@
 package io.digdag.core.agent;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Optional;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.Inject;
@@ -7,12 +8,13 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.digdag.client.config.Config;
 import io.digdag.client.config.ConfigException;
 import io.digdag.client.config.ConfigFactory;
-import io.digdag.core.database.TransactionManager;
+import io.digdag.core.Limits;
 import io.digdag.core.log.LogLevel;
+import io.digdag.core.log.LogMarkers;
 import io.digdag.core.log.TaskContextLogging;
 import io.digdag.core.log.TaskLogger;
-import io.digdag.core.workflow.WorkflowCompiler;
 import io.digdag.core.ErrorReporter;
+import io.digdag.metrics.DigdagTimed;
 import io.digdag.spi.Operator;
 import io.digdag.spi.OperatorContext;
 import io.digdag.spi.OperatorFactory;
@@ -24,6 +26,8 @@ import io.digdag.spi.TaskExecutionException;
 import io.digdag.spi.TaskRequest;
 import io.digdag.spi.TaskResult;
 import io.digdag.spi.TemplateException;
+import io.digdag.spi.metrics.DigdagMetrics;
+import static io.digdag.spi.metrics.DigdagMetrics.Category;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,6 +36,7 @@ import javax.annotation.PreDestroy;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
@@ -41,10 +46,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static com.google.common.base.Strings.isNullOrEmpty;
 import static io.digdag.spi.TaskExecutionException.buildExceptionErrorConfig;
+import static java.util.Locale.ENGLISH;
 
 public class OperatorManager
 {
@@ -66,11 +73,16 @@ public class OperatorManager
     private ErrorReporter errorReporter = ErrorReporter.empty();
 
     @Inject
+    private DigdagMetrics metrics;
+
+    private final Limits limits;
+
+    @Inject
     public OperatorManager(AgentConfig agentConfig, AgentId agentId,
             TaskCallbackApi callback, WorkspaceManager workspaceManager,
             ConfigFactory cf,
             ConfigEvalEngine evalEngine, OperatorRegistry registry,
-            SecretStoreManager secretStoreManager)
+            SecretStoreManager secretStoreManager, Limits limits)
     {
         this.agentConfig = agentConfig;
         this.agentId = agentId;
@@ -80,6 +92,7 @@ public class OperatorManager
         this.evalEngine = evalEngine;
         this.registry = registry;
         this.secretStoreManager = secretStoreManager;
+        this.limits = limits;
 
         this.heartbeatScheduler = Executors.newSingleThreadScheduledExecutor(
                 new ThreadFactoryBuilder()
@@ -104,10 +117,11 @@ public class OperatorManager
         // TODO wait for shutdown completion?
     }
 
+    @DigdagTimed(value = "opm_", category = "agent", appendMethodName = true)
     public void run(TaskRequest request)
     {
         long taskId = request.getTaskId();
-        String origThreadName = String.format("[%d:%s]%s", request.getSiteId(), request.getProjectName().or("----"), request.getTaskName());
+        String origThreadName = String.format("[%d:%s:%d:%d]%s", request.getSiteId(), request.getProjectName().or("----"), request.getSessionId(), request.getAttemptId(), request.getTaskName());
 
         // set task name to thread name so that logger shows it
         try (SetThreadName threadName = new SetThreadName(origThreadName)) {
@@ -129,7 +143,8 @@ public class OperatorManager
         }
     }
 
-    private void runWithHeartbeat(TaskRequest request)
+    @DigdagTimed(value = "opm_", category = "agent", appendMethodName = true)
+    protected void runWithHeartbeat(TaskRequest request)
     {
         try {
             workspaceManager.withExtractedArchive(request, () -> callback.openArchive(request), (projectPath) -> {
@@ -144,18 +159,18 @@ public class OperatorManager
                         else {
                             logger.error("Task failed, retrying", ex);
                         }
-                        callback.retryTask(request.getSiteId(),
-                                request.getTaskId(), request.getLockId(), agentId,
-                                ex.getRetryInterval().get(), ex.getStateParams(cf).get(),
-                                ex.getError(cf));
+                        callback.retryTask(request, agentId, ex.getRetryInterval().get(), ex.getStateParams(cf).get(), ex.getError(cf));
                     }
                     else {
-                        logger.error("Task {} failed.\n{}", request.getTaskName(), formatExceptionMessage(ex));
-                        logger.debug("", ex);
+                        if (request.isCancelRequested()) {
+                            logger.warn("Task {} is canceled.", request.getTaskName());
+                        }
+                        else {
+                            logger.error("Task {} failed.\n{}", request.getTaskName(), formatExceptionMessage(ex));
+                            logger.debug("", ex);
+                        }
                         // TODO use debug to log stacktrace here
-                        callback.taskFailed(request.getSiteId(),
-                                request.getTaskId(), request.getLockId(), agentId,
-                                ex.getError(cf).get());  // TODO is error set?
+                        callback.taskFailed(request, agentId, ex.getError(cf).get());  // TODO is error set?
                     }
                 }
                 catch (RuntimeException | AssertionError ex) { // Avoid infinite task retry cause of AssertionError by Operators
@@ -163,39 +178,66 @@ public class OperatorManager
                         logger.error("Configuration error at task {}: {}", request.getTaskName(), formatExceptionMessage(ex));
                     }
                     else {
-                        logger.error("Task failed with unexpected error: {}", ex.getMessage(), ex);
+                        logger.error(
+                                LogMarkers.UNEXPECTED_SERVER_ERROR,
+                                "Task failed with unexpected error: {}", ex.getMessage(), ex);
                     }
-                    callback.taskFailed(request.getSiteId(),
-                            request.getTaskId(), request.getLockId(), agentId,
-                            buildExceptionErrorConfig(ex).toConfig(cf));  // no retry
+                    callback.taskFailed(request, agentId, buildExceptionErrorConfig(ex).toConfig(cf));  // no retry
+                }
+                catch (Throwable ex) {
+                    logger.error(
+                            LogMarkers.UNEXPECTED_SERVER_ERROR,
+                            "Task failed with unexpected error: {}", ex.getMessage(), ex);
+
+                    // This block catches OutOfMemoryError and its cause can be either deterministic or non-deterministic.
+                    // So, OperatorManager can't always cancel the failed task.
+                    if (request.isCancelRequested()) {
+                        logger.warn("This task will be canceled since it's already requested to be canceled");
+                        // This call cancels a task if it's requested to be canceled
+                        callback.taskFailed(request, agentId, buildExceptionErrorConfig(ex).toConfig(cf));
+                    }
                 }
                 return true;
             });
         }
         catch (RuntimeException | IOException ex) {
             // exception happened in workspaceManager
-            logger.error("Task failed with unexpected error: {}", ex.getMessage(), ex);
-            callback.taskFailed(request.getSiteId(),
-                    request.getTaskId(), request.getLockId(), agentId,
-                    buildExceptionErrorConfig(ex).toConfig(cf));
+            logger.error(
+                    LogMarkers.UNEXPECTED_SERVER_ERROR,
+                    "Task failed with unexpected error: {}", ex.getMessage(), ex);
+            callback.taskFailed(request, agentId, buildExceptionErrorConfig(ex).toConfig(cf));
         }
     }
 
-    private void runWithWorkspace(Path projectPath, TaskRequest request)
+    @DigdagTimed(value = "opm_", category = "agent", appendMethodName = true)
+    protected Config evalConfig(TaskRequest request)
+            throws RuntimeException, AssertionError
+    {
+        try {
+            Config all = cf.create();
+            all.merge(request.getConfig());  // export / carry params (TaskRequest.config sent by WorkflowExecutor doesn't include config of this task)
+            Config runtimeParams = RuntimeParams.buildRuntimeParams(request.getConfig().getFactory(), request).deepCopy();
+            all.merge(runtimeParams); //runtime parameter should not be override request parameters
+
+            Config evalParams = all.deepCopy();
+            all.merge(request.getLocalConfig());
+
+            //ToDo get metrics on parameter size
+            return evalEngine.eval(all, evalParams);
+        }
+        catch (TemplateException te) {
+            throw new ConfigException(te.getMessage(), te);
+        }
+    }
+
+    @DigdagTimed(value = "opm_", category = "agent", appendMethodName = true)
+    protected void runWithWorkspace(Path projectPath, TaskRequest request)
         throws TaskExecutionException
     {
         // evaluate config and creates the complete merged config.
         Config config;
         try {
-            Config all = RuntimeParams.buildRuntimeParams(request.getConfig().getFactory(), request).deepCopy();
-            all.merge(request.getConfig());  // export / carry params (TaskRequest.config sent by WorkflowExecutor doesn't include config of this task)
-            Config evalParams = all.deepCopy();
-            all.merge(request.getLocalConfig());
-
-            config = evalEngine.eval(all, evalParams);
-        }
-        catch (TemplateException ex) {
-            throw new ConfigException(ex.getMessage(), ex);
+            config = evalConfig(request);
         }
         catch (ConfigException ex) {
             throw ex;
@@ -206,14 +248,19 @@ public class OperatorManager
         catch (AssertionError ex) { // Avoid infinite task retry cause of AssertionError by ConfigEvalEngine(nashorn)
             throw new RuntimeException("Unexpected error happened in ConfigEvalEngine: " + ex.getMessage(), ex);
         }
-        logger.debug("evaluated config: {}", config);
+        logger.debug("evaluated config: {}", filterConfigForLogging(config));
 
         Set<String> shouldBeUsedKeys = new HashSet<>(request.getLocalConfig().getKeys());
 
         String type;
         if (config.has("_type")) {
             type = config.get("_type", String.class);
-            logger.info("type: {}", type);
+            if (checkTaskLogPrintable(request)) { // Reduce task log output for polling
+                logger.info("type: {}", type);
+            }
+            else {
+                logger.debug("(retry: {}) type: {}", request.getRetryCount(), type);
+            }
             shouldBeUsedKeys.remove("_type");
         }
         else {
@@ -223,16 +270,21 @@ public class OperatorManager
                 .findFirst();
             if (!operatorKey.isPresent()) {
                 // TODO warning
-                callback.taskSucceeded(request.getSiteId(),
-                        request.getTaskId(), request.getLockId(), agentId,
-                        TaskResult.empty(cf));
+                callback.taskSucceeded(request, agentId, TaskResult.empty(cf));
+
+
                 return;
             }
             type = operatorKey.get().substring(0, operatorKey.get().length() - 1);
             Object command = config.getOptional(operatorKey.get(), Object.class).orNull();
             config.set("_type", type);
             config.set("_command", command);
-            logger.info("{}>: {}", type, Optional.fromNullable(command).or(""));
+            if (checkTaskLogPrintable(request)) { // Reduce task log output for polling
+                logger.info("{}>: {}", type, Optional.fromNullable(command).or(""));
+            }
+            else {
+                logger.debug("(retry: {}) {}>: {}", request.getRetryCount(), type, Optional.fromNullable(command).or(""));
+            }
             shouldBeUsedKeys.remove(operatorKey.get());
         }
 
@@ -247,7 +299,6 @@ public class OperatorManager
 
         // Track accessed keys using UsedKeysSet class
         CheckedConfig.UsedKeysSet usedKeys = new CheckedConfig.UsedKeysSet();
-
         TaskRequest mergedRequest = TaskRequest.builder()
             .from(request)
             .localConfig(new CheckedConfig(localConfig, usedKeys))
@@ -263,9 +314,31 @@ public class OperatorManager
             }
         }
 
-        callback.taskSucceeded(request.getSiteId(),
-                request.getTaskId(), request.getLockId(), agentId,
-                result);
+        callback.taskSucceeded(request, agentId, result);
+    }
+
+    /***
+     * Check task log should be printed or not.
+     * Reduce iterating output in polling
+     * Conditions:
+     *    true if the first polling
+     *    true if task duration larger than 30 min and every 10 polling.
+     * @param request
+     * @return
+     */
+    @VisibleForTesting
+    static boolean checkTaskLogPrintable(TaskRequest request)
+    {
+        boolean print = false;
+        if (request.getRetryCount() == 0) {
+            print = true;
+        }
+        else if (request.getStartedAt().isPresent() &&
+                Instant.now().isAfter(request.getStartedAt().get().plusSeconds(30*60)) &&
+                request.getRetryCount() % 10 == 0){
+            print = true;
+        }
+        return print;
     }
 
     private void warnUnusedKeys(TaskRequest request, Set<String> shouldBeUsedButNotUsedKeys, Collection<String> candidateKeys)
@@ -279,6 +352,7 @@ public class OperatorManager
         }
     }
 
+    @DigdagTimed(value = "opm_", category = "agent", appendMethodName = true)
     protected TaskResult callExecutor(Path projectPath, String type, TaskRequest mergedRequest)
     {
         OperatorFactory factory = registry.get(mergedRequest, type);
@@ -308,9 +382,19 @@ public class OperatorManager
                 GrantedPrivilegedVariables.privilegedSecretProvider(secretContext, secretStore));
 
         OperatorContext context = new DefaultOperatorContext(
-                projectPath, mergedRequest, secretProvider, privilegedVariables);
+                projectPath, mergedRequest, secretProvider, privilegedVariables, limits);
 
         Operator operator = factory.newOperator(context);
+
+        if (mergedRequest.isCancelRequested()) {
+            // NOTE: In the case of failure to perform cleanup,
+            // target resources continue to remain
+            operator.cleanup(mergedRequest);
+            // Throw exception to stop the task
+            throw new TaskExecutionException(String.format(ENGLISH,
+                    "Got a cancel-requested: attempt_id=%d, task_id=%d",
+                    mergedRequest.getAttemptId(), mergedRequest.getTaskId()));
+        }
 
         return operator.run();
     }
@@ -318,20 +402,23 @@ public class OperatorManager
     private void heartbeat()
     {
         try {
-            Map<Integer, List<String>> sites = runningTaskMap.values().stream()
+            Map<Integer, List<TaskRequest>> sites = runningTaskMap.values().stream()
                 .collect(Collectors.groupingBy(
                             TaskRequest::getSiteId,
-                            Collectors.mapping(TaskRequest::getLockId, Collectors.toList())
+                            Collectors.mapping(Function.identity(), Collectors.toList())
                             ));
-            for (Map.Entry<Integer, List<String>> pair : sites.entrySet()) {
+            for (Map.Entry<Integer, List<TaskRequest>> pair : sites.entrySet()) {
                 int siteId = pair.getKey();
-                List<String> lockIds = pair.getValue();
-                callback.taskHeartbeat(siteId, lockIds, agentId, agentConfig.getLockRetentionTime());
+                List<TaskRequest> taskRequests = pair.getValue();
+                callback.taskHeartbeat(siteId, taskRequests, agentId, agentConfig.getLockRetentionTime());
             }
         }
         catch (Throwable t) {
-            logger.error("Uncaught exception during sending task heartbeats to a server. Ignoring. Heartbeat thread will be retried.", t);
+            logger.error(
+                    LogMarkers.UNEXPECTED_SERVER_ERROR,
+                    "Uncaught exception during sending task heartbeats to a server. Ignoring. Heartbeat thread will be retried.", t);
             errorReporter.reportUncaughtError(t);
+            metrics.increment(Category.AGENT, "uncaughtErrors");
         }
     }
 
@@ -371,5 +458,31 @@ public class OperatorManager
         for (Throwable t : ex.getSuppressed()) {
             collectExceptionMessage(sb, t, used);
         }
+    }
+
+    private static final String[] CONFIG_KEYS_FOR_LOGGING = {
+            "project_id",
+            "session_id",
+            "session_time",
+            "attempt_id",
+            "task_name",
+            "last_session_time",
+            "last_executed_session_time",
+            "next_session_time",
+            "session_uuid",
+            "timezone"
+    };
+
+    @VisibleForTesting
+    public Config filterConfigForLogging(Config src)
+    {
+        Config dst = cf.create();
+        for (String key : CONFIG_KEYS_FOR_LOGGING) {
+            Optional<Object> v = src.getOptional(key, Object.class);
+            if (v.isPresent()) {
+                dst.set(key, v.get());
+            }
+        }
+        return dst;
     }
 }

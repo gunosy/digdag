@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.TextNode;
-import com.google.common.base.Throwables;
 import com.google.common.base.Optional;
 import com.google.common.collect.LinkedHashMultimap;
 import com.google.inject.Inject;
@@ -13,6 +12,7 @@ import io.digdag.client.config.Config;
 import io.digdag.client.config.ConfigException;
 import io.digdag.client.config.ConfigFactory;
 import io.digdag.client.config.ConfigKey;
+import io.digdag.commons.ThrowablesUtil;
 import io.digdag.core.Environment;
 import io.digdag.client.DigdagVersion;
 import io.digdag.spi.ImmutableTaskResult;
@@ -30,6 +30,7 @@ import io.digdag.util.UserSecretTemplate;
 import org.apache.http.NameValuePair;
 import org.apache.http.client.utils.URLEncodedUtils;
 import org.eclipse.jetty.client.HttpClient;
+import org.eclipse.jetty.client.HttpContentResponse;
 import org.eclipse.jetty.client.HttpProxy;
 import org.eclipse.jetty.client.HttpResponseException;
 import org.eclipse.jetty.client.Origin;
@@ -59,6 +60,7 @@ import java.util.concurrent.TimeoutException;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.eclipse.jetty.http.HttpHeader.AUTHORIZATION;
+import static org.eclipse.jetty.http.HttpHeader.CONTENT_LENGTH;
 import static org.eclipse.jetty.http.HttpHeader.USER_AGENT;
 
 public class HttpOperatorFactory
@@ -200,7 +202,7 @@ public class HttpOperatorFactory
             configureQueryParameters(request);
 
             ContentResponse response = PollingRetryExecutor.pollingRetryExecutor(state, "request")
-                    .withErrorMessage("HTTP request failed")
+                    .withErrorMessage((ex) -> "HTTP request failed. " + ex.getMessage())
                     .run(s -> execute(request, uriIsSecret));
 
             return response;
@@ -293,19 +295,19 @@ public class HttpOperatorFactory
                     case HttpStatus.REQUEST_TIMEOUT_408:
                     case HttpStatus.TOO_MANY_REQUESTS_429:
                         // Retry these.
-                        return new RuntimeException("Failed HTTP request: " + requestStatus(req, res, uriIsSecret));
+                        return new RuntimeException("Failed HTTP request: " + requestStatus(req, res, uriIsSecret) + responseSummary(res));
                     default:
                         // 4xx: The request is invalid for this resource. Fail hard without retrying.
-                        return new TaskExecutionException("HTTP 4XX Client Error: " + requestStatus(req, res, uriIsSecret));
+                        return new TaskExecutionException("HTTP 4XX Client Error: " + requestStatus(req, res, uriIsSecret) + responseSummary(res));
                 }
             }
             else if (res.getStatus() >= 500 && res.getStatus() < 600) {
                 // 5xx: Server Error. This is hopefully ephemeral.
-                return ephemeralError("HTTP 5XX Server Error: " + requestStatus(req, res, uriIsSecret));
+                return ephemeralError("HTTP 5XX Server Error: " + requestStatus(req, res, uriIsSecret) + responseSummary(res));
             }
             else {
                 // Unknown status code. Treat as an ephemeral error.
-                return ephemeralError("Unexpected HTTP status: " + requestStatus(req, res, uriIsSecret));
+                return ephemeralError("Unexpected HTTP status: " + requestStatus(req, res, uriIsSecret) + responseSummary(res));
             }
         }
 
@@ -330,19 +332,19 @@ public class HttpOperatorFactory
             }
             catch (InterruptedException e) {
                 logger.debug("HTTP request interrupted: {}", req, e);
-                throw Throwables.propagate(e);
+                throw ThrowablesUtil.propagate(e);
             }
             catch (TimeoutException e) {
                 logger.debug("HTTP request timeout: {}", req, e);
-                throw Throwables.propagate(e);
+                throw ThrowablesUtil.propagate(e);
             }
             catch (ExecutionException e) {
                 logger.debug("HTTP request error: {}", req, e);
                 if (e.getCause() != null) {
-                    throw Throwables.propagate(e.getCause());
+                    throw ThrowablesUtil.propagate(e.getCause());
                 }
                 else {
-                    throw Throwables.propagate(e);
+                    throw ThrowablesUtil.propagate(e);
                 }
             }
             return res;
@@ -351,7 +353,7 @@ public class HttpOperatorFactory
         private String requestStatus(Request request, Response r, boolean uriIsSecret)
         {
             String safeUri = safeUri(request, uriIsSecret);
-            return request.getMethod() + " " + safeUri + ": " + r.getStatus() + " " + HttpStatus.getMessage(r.getStatus());
+            return request.getMethod() + " " + safeUri + " - " + r.getStatus() + " " + HttpStatus.getMessage(r.getStatus());
         }
 
         private String safeUri(Request request, boolean uriIsSecret)
@@ -365,9 +367,37 @@ public class HttpOperatorFactory
                 safeUri = new URI(uri.getScheme(), null, uri.getHost(), uri.getPort(), uri.getRawPath(), uri.getRawQuery(), uri.getRawFragment());
             }
             catch (URISyntaxException e) {
-                throw Throwables.propagate(e);
+                throw ThrowablesUtil.propagate(e);
             }
             return safeUri.toString();
+        }
+
+        private String responseSummary(Response r)
+        {
+            if (r instanceof HttpContentResponse) {
+                HttpContentResponse res = (HttpContentResponse) r;
+                String contentLengthHeader = res.getHeaders().get(CONTENT_LENGTH);
+                if (contentLengthHeader != null) {
+                    // Skip if Content-Length header suggests response body is too long
+                    try {
+                        if (Integer.parseInt(contentLengthHeader) > maxStoredResponseContentSize) {
+                            return ": (too long response body)";
+                        }
+                    }
+                    catch (Exception ex) {
+                        return ": (too long response body)";
+                    }
+                }
+                String body = res.getContentAsString();
+                if (body.length() > 200) {
+                    // Truncate too long message
+                    body = body.substring(0, 200 - 3) + "...";
+                }
+                return ": " + body;
+            }
+            else {
+                return "";
+            }
         }
 
         private TaskResult result(ContentResponse response, boolean storeContent)

@@ -46,7 +46,7 @@
     loop>: ${moment(last_session_time).daysInMonth()}
     _do:
       require>: daily_workflow
-      session_time: ${moment(last_session_time).add(i, 'day')}
+      session_time: ${moment(last_session_time).add(i, 'day').format()}
   ```
 
 * **project_id**: project_id
@@ -88,6 +88,8 @@
   ignore_failure: true
   ```
 
+  require> evaluates *ignore_failure* at last of its process. If rerun_on is set and require> run new attempt, the result of new attempt is checked.
+
 * **params**: MAP
 
   This operator doesn't pass a parameter to another workflow. `params` options set parameters.
@@ -101,8 +103,9 @@
       param_name1: ${parent_param_name}
   ```
 
-  require> evaluates *ignore_failure* at last of its process. If rerun_on is set and require> run new attempt, the result of new attempt is checked.
-
 ## Notes
 - require> has been changed to ignore inherited *retry_attempt_name* parameter. 
   `digdag retry` command generates unique retry_attempt_name to run, but it is not passed to require>.
+
+
+

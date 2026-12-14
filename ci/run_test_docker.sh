@@ -2,6 +2,7 @@
 
 docker run \
 -v /var/run/docker.sock:/var/run/docker.sock \
+-v /tmp:/tmp:rw \
 -w /digdag \
 -v `pwd`/:/digdag \
 -v ~/.gradle:/root/.gradle \
@@ -21,7 +22,7 @@ docker run \
 -e REDSHIFT_IT_CONFIG="${REDSHIFT_IT_CONFIG}" \
 -e CI_NODE_TOTAL="${CI_NODE_TOTAL}" \
 -e CI_NODE_INDEX="${CI_NODE_INDEX}" \
--e CI_ACCEPTANCE_TEST=true \
+-e CI_ACCEPTANCE_TEST="${CI_ACCEPTANCE_TEST:-true}" \
 -e TEST_S3_ENDPOINT=$TEST_S3_ENDPOINT \
 -e TEST_S3_ACCESS_KEY_ID=$TEST_S3_ACCESS_KEY_ID \
 -e TEST_S3_SECRET_ACCESS_KEY=$TEST_S3_SECRET_ACCESS_KEY \

@@ -28,6 +28,8 @@ dependencies {
     // aws
     compile "com.amazonaws:aws-java-sdk-kms:${project.ext.awsJavaSdkVersion}"
     compile "com.amazonaws:aws-java-sdk-sts:${project.ext.awsJavaSdkVersion}"
+    compile "com.amazonaws:aws-java-sdk-ecs:${project.ext.awsJavaSdkVersion}"
+    compile "com.amazonaws:aws-java-sdk-logs:${project.ext.awsJavaSdkVersion}"
     compile "com.amazonaws:aws-java-sdk-s3:${project.ext.awsJavaSdkVersion}"
     compile "com.amazonaws:aws-java-sdk-emr:${project.ext.awsJavaSdkVersion}"
     compile "com.amazonaws:aws-java-sdk-dynamodb:${project.ext.awsJavaSdkVersion}"
@@ -38,17 +40,27 @@ dependencies {
     // gcs
     compile ('com.google.apis:google-api-services-storage:v1-rev20190910-1.30.3') {
         exclude group: 'com.google.guava', module: 'guava-jdk5'
-        exclude group: 'com.google.api-client', module: 'google-api-client'
+    }
+
+    // kubernetes
+    compile ('io.fabric8:kubernetes-client:5.12.1') {
+        // Avoid compilation failures due to dependencies
+        exclude group: 'org.slf4j', module: 'slf4j-api'
+        // TODO: digdag use version 3.12.0, upgrade to version 3.12.6.
+        exclude group: 'com.squareup.okhttp3', module: 'okhttp'
+        exclude group: 'com.fasterxml.jackson.dataformat', module: 'jackson-module-jaxb-annotations'
     }
 
     // dependency conflict resolution
     compile 'joda-time:joda-time:2.9.4'
 
-    compile ('com.google.auth:google-auth-library-credentials:0.4.0') { exclude group: 'com.google.guava', module: 'guava-jdk5' }
-    compile ('com.google.auth:google-auth-library-oauth2-http:0.4.0') { exclude group: 'com.google.guava', module: 'guava-jdk5' }
+    compile ('com.google.auth:google-auth-library-credentials:0.18.0') { exclude group: 'com.google.guava', module: 'guava-jdk5' }
+    compile ('com.google.auth:google-auth-library-oauth2-http:0.18.0') { exclude group: 'com.google.guava', module: 'guava-jdk5' }
     compile ('com.google.http-client:google-http-client:1.24.1') { exclude group: 'com.google.guava', module: 'guava-jdk5' }
     compile ('com.google.http-client:google-http-client-jackson2:1.24.1') { exclude group: 'com.google.guava', module: 'guava-jdk5' }
     compile ('com.google.oauth-client:google-oauth-client:1.22.0') { exclude group: 'com.google.guava', module: 'guava-jdk5' }
+
+    compile ('com.google.cloud:google-cloud-core:1.94.0') { exclude group: 'com.google.guava', module: 'guava-jdk5' }
 
     compile 'com.google.code.findbugs:jsr305:3.0.2'
 
@@ -84,5 +96,10 @@ dependencies {
     testCompile ('com.icegreen:greenmail:1.5.8'){
         exclude group: 'org.slf4j', module: 'slf4j-api'
 
+    }
+
+    test {
+        // for BqDdlOperatorFactoryTest
+        environment "GOOGLE_APPLICATION_CREDENTIALS", System.getProperty("java.io.tmpdir") + "/dummy-service-account-key.json"
     }
 }

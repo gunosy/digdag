@@ -13,8 +13,11 @@ import org.mockito.runners.MockitoJUnitRunner;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
+import static io.digdag.core.workflow.OperatorTestingUtils.newContext;
+import static io.digdag.core.workflow.OperatorTestingUtils.newTaskRequest;
+import static io.digdag.standards.operator.td.TdOperatorTestingUtils.newOperatorFactory;
 import static io.digdag.client.config.ConfigUtils.newConfig;
-import static io.digdag.core.workflow.OperatorTestingUtils.*;
+
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.any;
@@ -77,6 +80,80 @@ public class TdWaitTableOperatorFactoryTest
         assertTrue(jobRequest.getEngineVersion().isPresent());
         assertEquals("stable", jobRequest.getEngineVersion().get().toString());
 
+    }
+
+    @Test
+    public void testTDJobRequestParamsWithHiveEngineVersion()
+            throws Exception
+    {
+        Path projectPath = Paths.get("").normalize().toAbsolutePath();
+
+        Config config = newConfig()
+                .set("_command", "target_table_00")
+                .set("database", "testdb")
+                .set("engine", "hive")
+                .set("hive_engine_version", "stable");
+
+        when(op.submitNewJobWithRetry(any(TDJobRequest.class))).thenReturn("");
+        when(op.getDatabase()).thenReturn("testdb");
+
+        TDJobRequest jobRequest = testTDJobRequestParams(projectPath, config);
+
+        assertEquals("testdb", jobRequest.getDatabase());
+        assertTrue(jobRequest.getQuery().length() > 0);
+        assertEquals("hive", jobRequest.getType().toString());
+        assertTrue(jobRequest.getEngineVersion().isPresent());
+        assertEquals("stable", jobRequest.getEngineVersion().get().toString());
+    }
+
+    @Test
+    public void testHiveEngineVersionOverridesEngineVersion()
+            throws Exception
+    {
+        Path projectPath = Paths.get("").normalize().toAbsolutePath();
+
+        Config config = newConfig()
+                .set("_command", "target_table_00")
+                .set("database", "testdb")
+                .set("engine", "hive")
+                .set("engine_version", "stable")
+                .set("hive_engine_version", "current");
+
+        when(op.submitNewJobWithRetry(any(TDJobRequest.class))).thenReturn("");
+        when(op.getDatabase()).thenReturn("testdb");
+
+        TDJobRequest jobRequest = testTDJobRequestParams(projectPath, config);
+
+        assertEquals("testdb", jobRequest.getDatabase());
+        assertTrue(jobRequest.getQuery().length() > 0);
+        assertEquals("hive", jobRequest.getType().toString());
+        assertTrue(jobRequest.getEngineVersion().isPresent());
+        assertEquals("current", jobRequest.getEngineVersion().get().toString());
+    }
+
+    @Test
+    public void testHiveEngineVersionNotOverridesEngineVersionIfEngineIsPresto()
+            throws Exception
+    {
+        Path projectPath = Paths.get("").normalize().toAbsolutePath();
+
+        Config config = newConfig()
+                .set("_command", "target_table_00")
+                .set("database", "testdb")
+                .set("engine", "presto")
+                .set("engine_version", "stable")
+                .set("hive_engine_version", "current");
+
+        when(op.submitNewJobWithRetry(any(TDJobRequest.class))).thenReturn("");
+        when(op.getDatabase()).thenReturn("testdb");
+
+        TDJobRequest jobRequest = testTDJobRequestParams(projectPath, config);
+
+        assertEquals("testdb", jobRequest.getDatabase());
+        assertTrue(jobRequest.getQuery().length() > 0);
+        assertEquals("presto", jobRequest.getType().toString());
+        assertTrue(jobRequest.getEngineVersion().isPresent());
+        assertEquals("stable", jobRequest.getEngineVersion().get().toString());
     }
 
     private TDJobRequest testTDJobRequestParams(Path projectPath, Config config)

@@ -1,26 +1,24 @@
 package io.digdag.standards.operator;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.google.inject.Inject;
 import io.digdag.client.config.Config;
 import io.digdag.client.config.ConfigException;
-import io.digdag.core.Limits;
+import io.digdag.commons.ThrowablesUtil;
 import io.digdag.spi.Operator;
 import io.digdag.spi.OperatorFactory;
 import io.digdag.spi.OperatorContext;
 import io.digdag.spi.TaskRequest;
 import io.digdag.spi.TaskResult;
+import io.digdag.util.ParallelControl;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
-import java.nio.file.Path;
-import java.util.AbstractMap.SimpleImmutableEntry;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -50,10 +48,12 @@ public class ForEachOperatorFactory
             implements Operator
     {
         private final TaskRequest request;
+        private final OperatorContext context;
 
         public ForEachOperator(OperatorContext context)
         {
             this.request = context.getTaskRequest();
+            this.context = context;
         }
 
         @Override
@@ -74,8 +74,6 @@ public class ForEachOperatorFactory
 
             List<Map<Map.Entry<Integer, String>, Map.Entry<Integer, JsonNode>>> combinations = buildCombinations(entries);
 
-            boolean parallel = params.get("_parallel", boolean.class, false);
-
             Config generated = doConfig.getFactory().create();
             for (Map<Map.Entry<Integer, String>, Map.Entry<Integer, JsonNode>> combination : combinations) {
                 Config combinationConfig = params.getFactory().create();
@@ -90,9 +88,7 @@ public class ForEachOperatorFactory
                         subtask);
             }
 
-            if (parallel) {
-                generated.set("_parallel", parallel);
-            }
+            ParallelControl.of(params).copyIfNeeded(generated);
 
             return TaskResult.defaultBuilder(request)
                 .subtaskConfig(generated)
@@ -131,13 +127,13 @@ public class ForEachOperatorFactory
             return current;
         }
 
-        private static void enforceTaskCountLimit(Map<String, List<JsonNode>> entries)
+        private void enforceTaskCountLimit(Map<String, List<JsonNode>> entries)
         {
             int count = 1;
             for (List<JsonNode> nodes : entries.values()) {
                 count *= nodes.size();
-                if (count > Limits.maxWorkflowTasks()) {
-                    throw new ConfigException("Too many for_each subtasks. Limit: " + Limits.maxWorkflowTasks());
+                if (count > context.getMaxWorkflowTasks()) {
+                    throw new ConfigException("Too many for_each subtasks. Limit: " + context.getMaxWorkflowTasks());
                 }
             }
         }
@@ -184,7 +180,7 @@ public class ForEachOperatorFactory
                 return URLEncoder.encode(s, "UTF-8").replace("+", "%20");  // "+" is not allowed as a task name
             }
             catch (UnsupportedEncodingException ex) {
-                throw Throwables.propagate(ex);
+                throw ThrowablesUtil.propagate(ex);
             }
         }
     }

@@ -32,6 +32,8 @@ When you set those parameters, use [digdag secrets command](https://docs.digdag.
 
     digdag secrets --project my_project --set gcp.credential=@my-svc-account-b4df00d.json
 
+  If gcp.credential is not set, digdag tries to get [Application Default Credential](https://cloud.google.com/docs/authentication/production#automatically).
+
 ## Options
 
 * **bq>**: query.sql
@@ -42,6 +44,16 @@ When you set those parameters, use [digdag secrets command](https://docs.digdag.
 
   ```
   bq>: queries/step1.sql
+  ```
+
+* **location**: LOCATION
+
+  The location where the query job should run. See [locations](https://cloud.google.com/bigquery/docs/locations) for a list of available locations.
+
+  Examples:
+
+  ```
+  location: asia-northeast1
   ```
 
 * **dataset**: NAME
@@ -162,4 +174,3 @@ When you set those parameters, use [digdag secrets command](https://docs.digdag.
   The id of the BigQuery job that executed this query.
 
   Note: `bq.last_jobid` parameter is kept only for backward compatibility but you must not use it because it will be removed removed in a near future release.
-

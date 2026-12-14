@@ -3,7 +3,6 @@ package io.digdag.cli;
 import com.beust.jcommander.Parameter;
 import com.google.common.base.Function;
 import com.google.common.base.Optional;
-import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
@@ -13,7 +12,9 @@ import com.google.inject.multibindings.Multibinder;
 import io.digdag.client.config.Config;
 import io.digdag.client.config.ConfigException;
 import io.digdag.client.config.ConfigFactory;
+import io.digdag.commons.ThrowablesUtil;
 import io.digdag.core.DigdagEmbed;
+import io.digdag.core.Limits;
 import io.digdag.core.LocalSite;
 import io.digdag.core.LocalSite.StoreWorkflowResult;
 import io.digdag.core.agent.AgentConfig;
@@ -49,12 +50,14 @@ import io.digdag.core.workflow.Workflow;
 import io.digdag.core.workflow.WorkflowCompiler;
 import io.digdag.core.workflow.WorkflowExecutor;
 import io.digdag.core.workflow.WorkflowTaskList;
+import io.digdag.server.ac.DefaultAccessController;
 import io.digdag.spi.ScheduleTime;
 import io.digdag.spi.Scheduler;
 import io.digdag.spi.SecretStore;
 import io.digdag.spi.SecretStoreManager;
 import io.digdag.spi.TaskRequest;
 import io.digdag.spi.TaskResult;
+import io.digdag.spi.ac.AccessController;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -219,6 +222,25 @@ public class Run
 
     private static final List<Long> USE_ALL = null;
 
+    protected DigdagEmbed.Bootstrap setupBootstrap(Properties systemProps)
+    {
+        return new DigdagEmbed.Bootstrap()
+                .setEnvironment(env)
+                .setSystemConfig(PropertyUtils.toConfigElement(systemProps))
+                .setSystemPlugins(loadSystemPlugins(systemProps))
+                .addModules(binder -> {
+                    Multibinder.newSetBinder(binder, SecretStore.class);
+                    binder.bind(SecretStoreManager.class).to(LocalSecretStoreManager.class).in(Scopes.SINGLETON);
+                    binder.bind(ResumeStateManager.class).in(Scopes.SINGLETON);
+                    binder.bind(YamlMapper.class).in(Scopes.SINGLETON);  // used by ResumeStateManager
+                    binder.bind(LogModule.class).in(Scopes.SINGLETON);
+                    binder.bind(Run.class).toProvider(() -> this);  // used by OperatorManagerWithSkip
+                    binder.bind(AccessController.class).to(DefaultAccessController.class).in(Scopes.SINGLETON);
+                })
+                .overrideModulesWith((binder) ->
+                        binder.bind(OperatorManager.class).to(OperatorManagerWithSkip.class).in(Scopes.SINGLETON));
+    }
+
     public void run(String workflowNameArg, String matchPattern)
             throws Exception
     {
@@ -233,23 +255,7 @@ public class Run
             systemProps.setProperty("log-server.local.path", taskLogPath);
         }
 
-        try (DigdagEmbed digdag = new DigdagEmbed.Bootstrap()
-                .setEnvironment(env)
-                .setSystemConfig(PropertyUtils.toConfigElement(systemProps))
-                .setSystemPlugins(loadSystemPlugins(systemProps))
-                .addModules(binder -> {
-                    Multibinder.newSetBinder(binder, SecretStore.class);
-                    binder.bind(SecretStoreManager.class).to(LocalSecretStoreManager.class).in(Scopes.SINGLETON);
-                    binder.bind(ResumeStateManager.class).in(Scopes.SINGLETON);
-                    binder.bind(YamlMapper.class).in(Scopes.SINGLETON);  // used by ResumeStateManager
-                    binder.bind(LogModule.class).in(Scopes.SINGLETON);
-                    binder.bind(Run.class).toProvider(() -> this);  // used by OperatorManagerWithSkip
-                })
-                .overrideModulesWith((binder) -> {
-                    binder.bind(OperatorManager.class).to(OperatorManagerWithSkip.class).in(Scopes.SINGLETON);
-                })
-                .initializeWithoutShutdownHook()) {
-
+        try (DigdagEmbed digdag = setupBootstrap(systemProps).initializeWithoutShutdownHook()) {
             run(systemProps, digdag.getInjector(), workflowNameArg, matchPattern);
         }
     }
@@ -627,7 +633,7 @@ public class Run
             return Optional.absent();
         }
         catch (IOException ex) {
-            throw Throwables.propagate(ex);
+            throw ThrowablesUtil.propagate(ex);
         }
     }
 
@@ -661,9 +667,9 @@ public class Run
                 ConfigFactory cf,
                 ConfigEvalEngine evalEngine, OperatorRegistry registry,
                 Run cmd, YamlMapper yamlMapper,
-                SecretStoreManager secretStoreManager)
+                SecretStoreManager secretStoreManager, Limits limits)
         {
-            super(config, agentId, callback, workspaceManager, cf, evalEngine, registry, secretStoreManager);
+            super(config, agentId, callback, workspaceManager, cf, evalEngine, registry, secretStoreManager, limits);
             this.cf = cf;
             this.cmd = cmd;
             this.yamlMapper = yamlMapper;
@@ -674,15 +680,13 @@ public class Run
         {
             String fullName = request.getTaskName();
             TaskResult result = cmd.skipTaskReports.apply(fullName);
-            String origThreadName = String.format("[%d:%s]%s", request.getSiteId(), request.getProjectName().or("----"), request.getTaskName());
+            String origThreadName = String.format("[%d:%s:%d:%d]%s", request.getSiteId(), request.getProjectName().or("----"), request.getSessionId(), request.getAttemptId(), request.getTaskName());
             if (result != null) {
                 try (SetThreadName threadName = new SetThreadName(origThreadName)) {
                     logger.warn("Skipped");
                 }
-                callback.taskSucceeded(request.getSiteId(),
-                        request.getTaskId(), request.getLockId(), agentId,
-                        result);
-        }
+                callback.taskSucceeded(request, agentId, result);
+            }
             else {
                 super.run(request);
             }

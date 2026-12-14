@@ -1,15 +1,14 @@
 package io.digdag.core.workflow;
 
-import com.google.common.base.Throwables;
 import com.google.common.io.Resources;
 import io.digdag.client.config.Config;
 import io.digdag.client.config.ConfigException;
 import io.digdag.client.config.ConfigFactory;
+import io.digdag.commons.ThrowablesUtil;
 import io.digdag.core.DigdagEmbed;
 import io.digdag.core.config.YamlConfigLoader;
 import org.junit.AfterClass;
 import org.junit.Before;
-import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Rule;
 import org.junit.Test;
@@ -57,7 +56,7 @@ public class WorkflowCompilerTest
                     .toConfig(embed.getInjector().getInstance(ConfigFactory.class));
         }
         catch (IOException ex) {
-            throw Throwables.propagate(ex);
+            throw ThrowablesUtil.propagate(ex);
         }
     }
 
@@ -91,4 +90,21 @@ public class WorkflowCompilerTest
         exception.expect(ConfigException.class);
         compiler.compile("invalid_error_task", config);
     }
+
+    @Test
+    public void verifyVariableForParallelInGroupFail()
+    {
+        Config config = loadYamlResource("/io/digdag/core/workflow/parallel_variable_group.dig");
+        exception.expect(ConfigException.class);
+        compiler.compile("parallel_variable_group", config);
+    }
+
+    @Test
+    public void verifyVariableForParallel()
+    {
+        Config config = loadYamlResource("/io/digdag/core/workflow/parallel_variable_loop.dig");
+        // Currently there is no error in this case (loop operators with parallel)
+        compiler.compile("parallel_variable_loop", config);
+    }
+
 }

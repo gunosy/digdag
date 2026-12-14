@@ -13,7 +13,6 @@ import com.github.rholder.retry.RetryerBuilder;
 import com.google.common.base.Optional;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
-import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableMap;
 import io.digdag.client.api.Id;
 import io.digdag.client.api.JacksonTimeModule;
@@ -26,8 +25,10 @@ import io.digdag.client.api.RestRevisionCollection;
 import io.digdag.client.api.RestSchedule;
 import io.digdag.client.api.RestScheduleCollection;
 import io.digdag.client.api.RestScheduleBackfillRequest;
+import io.digdag.client.api.RestScheduleEnableRequest;
 import io.digdag.client.api.RestScheduleSkipRequest;
 import io.digdag.client.api.RestScheduleSummary;
+import io.digdag.client.api.RestSecret;
 import io.digdag.client.api.RestSecretList;
 import io.digdag.client.api.RestSession;
 import io.digdag.client.api.RestSessionCollection;
@@ -44,6 +45,7 @@ import io.digdag.client.api.SecretValidation;
 import io.digdag.client.api.SessionTimeTruncate;
 import io.digdag.client.config.Config;
 import io.digdag.client.config.ConfigFactory;
+import io.digdag.commons.ThrowablesUtil;
 import org.jboss.resteasy.client.jaxrs.ResteasyClientBuilder;
 import org.jboss.resteasy.plugins.interceptors.encoding.AcceptEncodingGZIPFilter;
 import org.jboss.resteasy.plugins.interceptors.encoding.GZIPDecodingInterceptor;
@@ -70,6 +72,7 @@ import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -307,6 +310,16 @@ public class DigdagClient implements AutoCloseable
                 target("/api/projects"));
     }
 
+    public RestProjectCollection getProjects(Optional<Id> lastId, int count, Optional<String> namePattern)
+    {
+        return doGet(RestProjectCollection.class,
+                target("/api/projects")
+                .queryParam("last_id", lastId.orNull())
+                .queryParam("count", count)
+                .queryParam("name_pattern", namePattern.orNull())
+        );
+    }
+
     public RestProject getProject(Id projId)
     {
         return doGet(RestProject.class,
@@ -341,6 +354,18 @@ public class DigdagClient implements AutoCloseable
                 .queryParam("last_id", lastId.orNull()));
     }
 
+    public RestWorkflowDefinitionCollection getWorkflowDefinitions(Optional<Id> lastId, int count, String order,
+                                                                   Optional<String> namePattern)
+    {
+        return doGet(RestWorkflowDefinitionCollection.class,
+                target("/api/workflows")
+                .queryParam("last_id", lastId.orNull())
+                .queryParam("count", count)
+                .queryParam("order", order)
+                .queryParam("name_pattern", namePattern.orNull())
+        );
+    }
+    
     public RestWorkflowDefinitionCollection getWorkflowDefinitions(Id projId)
     {
         return doGet(RestWorkflowDefinitionCollection.class,
@@ -424,25 +449,33 @@ public class DigdagClient implements AutoCloseable
     public RestProject putProjectRevision(String projName, String revision, File body, Optional<Instant> scheduleFrom)
         throws IOException
     {
+        return putProjectRevision(projName, revision, body, scheduleFrom, Collections.emptyList(), Optional.absent());
+    }
+
+    public RestProject putProjectRevision(
+            String projName,
+            String revision,
+            File body,
+            Optional<Instant> scheduleFrom,
+            List<String> clearSchedule,
+            Optional<Boolean> clearAllSchedules)
+        throws IOException
+    {
         Preconditions.checkArgument(!Strings.isNullOrEmpty(projName), "projName");
         Preconditions.checkArgument(!Strings.isNullOrEmpty(revision), "revision");
+        WebTarget target = target("/api/projects")
+                .queryParam("project", projName)
+                .queryParam("revision", revision);
         if (scheduleFrom.isPresent()) {
-            return doPut(RestProject.class,
-                    "application/gzip",
-                    body,
-                    target("/api/projects")
-                    .queryParam("project", projName)
-                    .queryParam("revision", revision)
-                    .queryParam("schedule_from", scheduleFrom.get().toString()));
+            target = target.queryParam("schedule_from", scheduleFrom.get().toString());
         }
-        else {
-            return doPut(RestProject.class,
-                    "application/gzip",
-                    body,
-                    target("/api/projects")
-                    .queryParam("project", projName)
-                    .queryParam("revision", revision));
+        if (clearSchedule.size() > 0) {
+            target = target.queryParam("clear_schedule", clearSchedule.toArray(new String[0]));
         }
+        if (clearAllSchedules.isPresent()) {
+            target = target.queryParam("clear_schedule_all", clearAllSchedules.get());
+        }
+        return doPut(RestProject.class, "application/gzip", body, target);
     }
 
     @FunctionalInterface
@@ -663,7 +696,7 @@ public class DigdagClient implements AutoCloseable
 
             return doGet(RestLogFileHandleCollection.class, webTarget);
         } catch (UnsupportedEncodingException ex) {
-            throw Throwables.propagate(ex);
+            throw ThrowablesUtil.propagate(ex);
         }
     }
 
@@ -723,7 +756,7 @@ public class DigdagClient implements AutoCloseable
         }
         catch (ExecutionException | RetryException e) {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
-            throw Throwables.propagate(cause);
+            throw ThrowablesUtil.propagate(cause);
         }
     }
 
@@ -763,7 +796,7 @@ public class DigdagClient implements AutoCloseable
 
     public void killSessionAttempt(Id attemptId)
     {
-        doPost(void.class,
+        doPost(RestSessionAttempt.class,
                 new HashMap<String, String>(),
                 target("/api/attempts/{id}/kill")
                 .resolveTemplate("id", attemptId));
@@ -835,6 +868,17 @@ public class DigdagClient implements AutoCloseable
                         .resolveTemplate("id", scheduleId));
     }
 
+    public RestScheduleSummary enableSchedule(Id scheduleId, boolean skipSchedule, Optional<String> nextTime)
+    {
+        return doPost(RestScheduleSummary.class,
+                RestScheduleEnableRequest.builder()
+                    .skipSchedule(skipSchedule)
+                    .nextTime(nextTime)
+                    .build(),
+                target("/api/schedules/{id}/enable")
+                        .resolveTemplate("id", scheduleId));
+    }
+
     static class Version
     {
         private final Map<String, Object> map;
@@ -879,6 +923,8 @@ public class DigdagClient implements AutoCloseable
         if (response.getStatusInfo().getFamily() != SUCCESSFUL) {
             throw new WebApplicationException("Failed to set project secret: " + response.getStatusInfo());
         }
+
+        response.readEntity(RestSecret.class);
     }
 
     public void deleteProjectSecret(Id projectId, String key)
@@ -897,6 +943,8 @@ public class DigdagClient implements AutoCloseable
         if (response.getStatusInfo().getFamily() != SUCCESSFUL) {
             throw new WebApplicationException("Failed to delete project secret: " + response.getStatusInfo());
         }
+
+        response.readEntity(RestSecret.class);
     }
 
     public RestSecretList listProjectSecrets(Id projectId)

@@ -123,9 +123,9 @@ public class DatabaseTestingUtils
                 handle.createStatement("SET REFERENTIAL_INTEGRITY TRUE").execute();
                 break;
             default:
-                // postgresql needs "CASCADE" option to TRUNCATE
+                // postgresql needs "CASCADE" to TRUNCATE, and "RESTART IDENTITY" so that ids start from 1 in every test
                 for (String name : Lists.reverse(Arrays.asList(ALL_TABLES))) {
-                    handle.createStatement("TRUNCATE " + name + " CASCADE").execute();
+                    handle.createStatement("TRUNCATE " + name + " RESTART IDENTITY CASCADE").execute();
                 }
                 break;
             }

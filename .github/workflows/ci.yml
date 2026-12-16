@@ -16,9 +16,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
+  suite:
+    name: Checks (${{ matrix.suite }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [h2, postgresql, validation]
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -29,18 +34,44 @@ jobs:
         path: |
           ~/.gradle/caches
           ~/.gradle/wrapper
-        key: gradle-${{ hashFiles('**/*.gradle', 'gradle/wrapper/gradle-wrapper.properties') }}
+        # One lane cannot fill another lane's immutable cache with only its dependencies.
+        key: gradle-ci-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.suite }}-${{ hashFiles('**/*.gradle', 'gradle/wrapper/gradle-wrapper.properties') }}
         restore-keys: |
-          gradle-
-    - name: Run tests in Docker
-      run: ci/run_test.sh
+          gradle-ci-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.suite }}-
+          gradle-${{ hashFiles('**/*.gradle', 'gradle/wrapper/gradle-wrapper.properties') }}
+    - name: Run checks in Docker
+      run: |
+        case "$CI_SUITE" in
+          h2) ci/run_test_h2.sh -x buildUi ;;
+          postgresql) ci/run_test_pg.sh ;;
+          validation)
+            ci/run_findbugs.sh
+            ci/validate.sh
+            ;;
+          *) printf 'Unknown CI suite: %s\n' "$CI_SUITE" >&2; exit 2 ;;
+        esac
       env:
-        # Explicitly skip IT
+        CI_SUITE: ${{ matrix.suite }}
+        # Retain the full, unsharded unit suite for each database. Acceptance tests stay opt-in.
         CI_ACCEPTANCE_TEST: false
-        # ci/run_test.sh and build.gradle shard by these. 0 of 1 runs everything in this job
         CI_NODE_INDEX: 0
         CI_NODE_TOTAL: 1
         BUILD_IMAGE: digdag/digdag-build:20210121T160201-c21ea363746ab5ef7f7503a1a6212a37b79a9943@sha256:b362bf87d1deb0bafdffe62df80151772906d03d4b449b4830cecc3acefae5a0
     - name: Hand the Gradle cache back to the runner user
       if: always()
-      run: sudo chown -R "$(id -u):$(id -g)" ~/.gradle
+      run: |
+        if [[ -d ~/.gradle ]]; then
+          sudo chown -R "$(id -u):$(id -g)" ~/.gradle
+        fi
+
+  # Retain the existing check name while making failure or cancellation in any lane visible.
+  build:
+    needs: suite
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: Require all check lanes to pass
+      env:
+        SUITE_RESULT: ${{ needs.suite.result }}
+      run: test "$SUITE_RESULT" = success
